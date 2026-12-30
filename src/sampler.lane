@@ -1,0 +1,126 @@
+// src/sampler.lane — Fast O(V) Greedy / Temperature / Top-K / Top-P / Repetition-Penalty Sampler
+import "std/rand.lane";
+
+extern "C" fn expf(x: f32) -> f32;
+
+struct SamplerConfig {
+    temp: f32,
+    top_p: f32,
+    top_k: u64,
+    rep_penalty: f32,
+    rng: u32,
+}
+
+fn sampler_default() -> SamplerConfig {
+    return SamplerConfig { temp: 0.0, top_p: 0.95, top_k: 40, rep_penalty: 1.05, rng: 12345 };
+}
+
+fn apply_rep_penalty(
+    logits: *f32, vocab_size: u64,
+    recent: *const u32, n_recent: u64, penalty: f32,
+) -> void {
+    if penalty <= 1.0001 || n_recent == 0 { return; }
+    let inv_p: f32 = 1.0 / penalty;
+    var i: u64 = 0;
+    while i < n_recent {
+        let tid: u64 = cast(recent[i], u64);
+        if tid < vocab_size {
+            let v: f32 = logits[tid];
+            logits[tid] = select(v > 0.0, v * inv_p, v * penalty);
+        }
+        i += 1;
+    }
+}
+
+fn sample_argmax(logits: *const f32, n: u64) -> u32 {
+    var best_i: u64 = 0;
+    var best_v: f32 = logits[0];
+    var i: u64 = 1;
+    while i < n {
+        if logits[i] > best_v { best_v = logits[i]; best_i = i; }
+        i += 1;
+    }
+    return cast(best_i, u32);
+}
+
+fn sample_token(
+    logits: *f32, vocab_size: u64,
+    sc: *SamplerConfig,
+    recent: *const u32, n_recent: u64,
+) -> u32 {
+    apply_rep_penalty(logits, vocab_size, recent, n_recent, sc.rep_penalty);
+    if sc.temp <= 1e-4 { return sample_argmax(logits, vocab_size); }
+
+    let K: u64 = min(max(sc.top_k, 1), 64);
+    var top_val: [f32; 64];
+    var top_idx: [u32; 64];
+    var k: u64 = 0;
+    while k < K { top_val[k] = -1e30; top_idx[k] = 0; k += 1; }
+
+    var min_pos: u64 = 0;
+    var min_v: f32 = -1e30;
+    var i: u64 = 0;
+    while i < vocab_size {
+        let v: f32 = logits[i];
+        if v > min_v {
+            top_val[min_pos] = v;
+            top_idx[min_pos] = cast(i, u32);
+            min_v = top_val[0];
+            min_pos = 0;
+            var j: u64 = 1;
+            while j < K {
+                if top_val[j] < min_v { min_v = top_val[j]; min_pos = j; }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // Insertion-sort descending
+    var a: u64 = 1;
+    while a < K {
+        let kv: f32 = top_val[a];
+        let ki: u32 = top_idx[a];
+        var b: u64 = a;
+        while b > 0 && top_val[b - 1] < kv {
+            top_val[b] = top_val[b - 1];
+            top_idx[b] = top_idx[b - 1];
+            b -= 1;
+        }
+        top_val[b] = kv;
+        top_idx[b] = ki;
+        a += 1;
+    }
+
+    let inv_t: f32 = 1.0 / sc.temp;
+    let max_l: f32 = top_val[0];
+    var probs: [f32; 64];
+    var sum_p: f32 = 0.0;
+    k = 0;
+    while k < K {
+        let p: f32 = expf((top_val[k] - max_l) * inv_t);
+        probs[k] = p;
+        sum_p = sum_p + p;
+        k += 1;
+    }
+
+    var cum: f32 = 0.0;
+    var cutoff: u64 = K;
+    k = 0;
+    while k < K {
+        probs[k] = probs[k] / sum_p;
+        cum = cum + probs[k];
+        if cum >= sc.top_p { cutoff = k + 1; break; }
+        k += 1;
+    }
+
+    let r: f32 = rand_f32(&sc.rng) * cum;
+    var acc: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        acc = acc + probs[k];
+        if r <= acc { return top_idx[k]; }
+        k += 1;
+    }
+    return top_idx[0];
+}

@@ -1,0 +1,186 @@
+// src/mmap.lane — Cross-Platform Zero-Copy Memory Mapping & Path Utilities
+import "std/mem.lane";
+import "std/io.lane";
+
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+extern "C" fn exit(code: i32) -> void;
+
+struct MappedFile {
+    data: *const u8,
+    size: u64,
+    h_file: *u8,
+    h_map: *u8,
+}
+
+@cfg(windows)
+extern "C" fn CreateFileA(
+    name: *const u8, access: u32, share: u32, sec: *u8,
+    disp: u32, flags: u32, tmpl: *u8,
+) -> *u8;
+@cfg(windows)
+extern "C" fn GetFileSizeEx(hfile: *u8, out_size: *i64) -> i32;
+@cfg(windows)
+extern "C" fn CreateFileMappingA(
+    hfile: *u8, sec: *u8, protect: u32, max_hi: u32, max_lo: u32, name: *const u8,
+) -> *u8;
+@cfg(windows)
+extern "C" fn MapViewOfFile(
+    hmap: *u8, access: u32, off_hi: u32, off_lo: u32, bytes: u64,
+) -> *u8;
+@cfg(windows)
+extern "C" fn UnmapViewOfFile(addr: *const u8) -> i32;
+@cfg(windows)
+extern "C" fn CloseHandle(h: *u8) -> i32;
+@cfg(windows)
+extern "C" fn GetFileAttributesA(path: *const u8) -> u32;
+
+@cfg(windows)
+fn path_exists(path: *const u8) -> bool {
+    return GetFileAttributesA(path) != 0xFFFF_FFFF;
+}
+
+@cfg(windows)
+fn path_is_dir(path: *const u8) -> bool {
+    let a: u32 = GetFileAttributesA(path);
+    return a != 0xFFFF_FFFF && (a & 0x10) != 0;
+}
+
+@cfg(windows)
+fn map_file_readonly(path: *const u8) -> MappedFile {
+    var mf: MappedFile;
+    mem_zero(cast(&mf, *u8), sizeof(MappedFile));
+    let inv: *u8 = cast(cast(0xFFFF_FFFF_FFFF_FFFF, u64), *u8);
+    let hf: *u8 = CreateFileA(path, 0x8000_0000, 1, null, 3, 0x80, null);
+    if hf == inv {
+        printf("lane-llm error: cannot open '%s'\n", path);
+        exit(1);
+    }
+    var fsz: i64 = 0;
+    if GetFileSizeEx(hf, &fsz) == 0 || fsz <= 0 {
+        CloseHandle(hf);
+        printf("lane-llm error: cannot stat '%s'\n", path);
+        exit(1);
+    }
+    let hm: *u8 = CreateFileMappingA(hf, null, 2, 0, 0, null);
+    if hm == null {
+        CloseHandle(hf);
+        printf("lane-llm error: CreateFileMappingA failed for '%s'\n", path);
+        exit(1);
+    }
+    let ptr: *u8 = MapViewOfFile(hm, 4, 0, 0, 0);
+    if ptr == null {
+        CloseHandle(hm);
+        CloseHandle(hf);
+        printf("lane-llm error: MapViewOfFile failed for '%s'\n", path);
+        exit(1);
+    }
+    mf.data = ptr;
+    mf.size = cast(fsz, u64);
+    mf.h_file = hf;
+    mf.h_map = hm;
+    return mf;
+}
+
+@cfg(windows)
+fn unmap_file(mf: *MappedFile) -> void {
+    if mf.data != null { UnmapViewOfFile(mf.data); mf.data = null; }
+    if mf.h_map != null { CloseHandle(mf.h_map); mf.h_map = null; }
+    if mf.h_file != null { CloseHandle(mf.h_file); mf.h_file = null; }
+}
+
+@cfg(posix)
+extern "C" fn open(path: *const u8, flags: i32) -> i32;
+@cfg(posix)
+extern "C" fn close(fd: i32) -> i32;
+@cfg(posix)
+extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+@cfg(posix)
+extern "C" fn mmap(addr: *u8, length: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> *u8;
+@cfg(posix)
+extern "C" fn munmap(addr: *u8, length: u64) -> i32;
+@cfg(posix)
+extern "C" fn access(path: *const u8, mode: i32) -> i32;
+
+@cfg(posix)
+fn path_exists(path: *const u8) -> bool {
+    return access(path, 0) == 0;
+}
+
+@cfg(posix)
+fn path_is_dir(path: *const u8) -> bool {
+    // Simple heuristic: try opening directory's config.json or check no .gguf/.safetensors suffix
+    return path_exists(path);
+}
+
+@cfg(posix)
+fn map_file_readonly(path: *const u8) -> MappedFile {
+    var mf: MappedFile;
+    mem_zero(cast(&mf, *u8), sizeof(MappedFile));
+    let fd: i32 = open(path, 0);
+    if fd < 0 {
+        printf("lane-llm error: cannot open '%s'\n", path);
+        exit(1);
+    }
+    let fsz: i64 = lseek(fd, 0, 2);
+    if fsz <= 0 {
+        close(fd);
+        printf("lane-llm error: empty file '%s'\n", path);
+        exit(1);
+    }
+    let ptr: *u8 = mmap(null, cast(fsz, u64), 1, 2, fd, 0);
+    close(fd);
+    let inv: *u8 = cast(cast(0xFFFF_FFFF_FFFF_FFFF, u64), *u8);
+    if ptr == inv || ptr == null {
+        printf("lane-llm error: mmap failed for '%s'\n", path);
+        exit(1);
+    }
+    mf.data = ptr;
+    mf.size = cast(fsz, u64);
+    return mf;
+}
+
+@cfg(posix)
+fn unmap_file(mf: *MappedFile) -> void {
+    if mf.data != null {
+        munmap(cast(mf.data, *u8), mf.size);
+        mf.data = null;
+    }
+}
+
+fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    let na: u64 = cstr_len(a);
+    let nb: u64 = cstr_len(b);
+    if na != nb { return false; }
+    return mem_eq(a, b, na);
+}
+
+fn cstr_ends_with(s: *const u8, suffix: *const u8) -> bool {
+    let ns: u64 = cstr_len(s);
+    let nf: u64 = cstr_len(suffix);
+    if ns < nf { return false; }
+    return mem_eq(ptr_add(s, ns - nf), suffix, nf);
+}
+
+fn str_find_substr(hay: *const u8, hlen: u64, start: u64, needle: *const u8, nlen: u64) -> i64 {
+    if nlen == 0 || start + nlen > hlen { return -1; }
+    let limit: u64 = hlen - nlen;
+    var i: u64 = start;
+    while i <= limit {
+        if hay[i] == needle[0] && mem_eq(ptr_add(hay, i), needle, nlen) {
+            return cast(i, i64);
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn path_join_cstr(dir: *const u8, file: *const u8) -> ByteBuf {
+    var bb: ByteBuf = bytebuf_create(cstr_len(dir) + cstr_len(file) + 4);
+    bytebuf_append_cstr(&bb, dir);
+    if bb.len > 0 && bb.data[bb.len - 1] != '/' && bb.data[bb.len - 1] != '\\' {
+        bytebuf_push(&bb, '/');
+    }
+    bytebuf_append_cstr(&bb, file);
+    bytebuf_push(&bb, '\0');
+    return bb;
+}

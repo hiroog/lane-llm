@@ -1,0 +1,151 @@
+// src/safetensors.lane — Dynamic Zero-Copy Safetensors Loader (supports any layer count / model size!)
+import "std/mem.lane";
+import "std/io.lane";
+import "mmap.lane";
+import "config.lane";
+
+fn st_parse_u64(s: *const u8, slen: u64, pos_io: *u64) -> u64 {
+    var i: u64 = *pos_io;
+    while i < slen && (s[i] < '0' || s[i] > '9') { i += 1; }
+    var v: u64 = 0;
+    while i < slen && s[i] >= '0' && s[i] <= '9' {
+        v = v * 10 + cast(s[i] - '0', u64);
+        i += 1;
+    }
+    *pos_io = i;
+    return v;
+}
+
+fn st_lookup_tensor(
+    mf: *const MappedFile,
+    name: *const u8,
+    kind_out: *WeightKind,
+    found_out: *bool,
+) -> *const u8 {
+    *found_out = false;
+    *kind_out = WeightKind.BF16;
+    let hlen: u64 = *cast(mf.data, *const u64);
+    let hdr: *const u8 = ptr_add(mf.data, 8);
+    let base: *const u8 = ptr_add(mf.data, 8 + hlen);
+
+    var key: ByteBuf = bytebuf_create(128);
+    bytebuf_push(&key, '"');
+    bytebuf_append_cstr(&key, name);
+    bytebuf_push(&key, '"');
+    let kpos: i64 = str_find_substr(hdr, hlen, 0, key.data, key.len);
+    bytebuf_destroy(&key);
+    if kpos < 0 { return null; }
+
+    let off_tag: *const u8 = "\"data_offsets\":[";
+    let opos: i64 = str_find_substr(hdr, hlen, cast(kpos, u64), off_tag, cstr_len(off_tag));
+    if opos < 0 { return null; }
+
+    // Detect dtype between kpos and opos
+    let sub_len: u64 = cast(opos - kpos, u64);
+    let sub_ptr: *const u8 = ptr_add(hdr, cast(kpos, u64));
+    if str_find_substr(sub_ptr, sub_len, 0, "\"F32\"", 5) >= 0 {
+        *kind_out = WeightKind.F32;
+    } else if str_find_substr(sub_ptr, sub_len, 0, "\"F16\"", 5) >= 0 {
+        *kind_out = WeightKind.F16;
+    } else {
+        *kind_out = WeightKind.BF16;
+    }
+
+    var cur: u64 = cast(opos, u64) + cstr_len(off_tag);
+    let start_off: u64 = st_parse_u64(hdr, hlen, &cur);
+    *found_out = true;
+    return ptr_add(base, start_off);
+}
+
+fn st_require_mat(mf: *const MappedFile, name: *const u8, rows: u64, cols: u64) -> WeightMat {
+    var kd: WeightKind = WeightKind.BF16;
+    var ok: bool = false;
+    let p: *const u8 = st_lookup_tensor(mf, name, &kd, &ok);
+    if !ok {
+        printf("lane-llm error: missing tensor '%s' in safetensors\n", name);
+        exit(1);
+    }
+    return WeightMat { kind: kd, data: p, rows: rows, cols: cols };
+}
+
+fn st_require_norm(mf: *const MappedFile, name: *const u8, len: u64) -> NormVec {
+    var kd: WeightKind = WeightKind.BF16;
+    var ok: bool = false;
+    let p: *const u8 = st_lookup_tensor(mf, name, &kd, &ok);
+    if !ok {
+        printf("lane-llm error: missing norm tensor '%s' in safetensors\n", name);
+        exit(1);
+    }
+    return NormVec { kind: kd, data: p, len: len };
+}
+
+fn st_layer_name(layer: u64, suffix: *const u8) -> ByteBuf {
+    var nm: ByteBuf = bytebuf_create(96);
+    bytebuf_append_cstr(&nm, "model.layers.");
+    bytebuf_append_u64(&nm, layer);
+    bytebuf_push(&nm, '.');
+    bytebuf_append_cstr(&nm, suffix);
+    bytebuf_push(&nm, '\0');
+    return nm;
+}
+
+fn safetensors_load_model(model_path: *const u8, cfg_path: *const u8) -> ModelWeights {
+    var mw: ModelWeights;
+    mem_zero(cast(&mw, *u8), sizeof(ModelWeights));
+    mw.cfg = config_load_json(cfg_path);
+    mw.mf = map_file_readonly(model_path);
+
+    let cfg: *const ModelConfig = &mw.cfg;
+    mw.embed_tokens = st_require_mat(&mw.mf, "model.embed_tokens.weight", cfg.vocab_size, cfg.dim);
+    mw.final_norm = st_require_norm(&mw.mf, "model.norm.weight", cfg.dim);
+
+    var lm_kd: WeightKind = WeightKind.BF16;
+    var lm_ok: bool = false;
+    let lm_p: *const u8 = st_lookup_tensor(&mw.mf, "lm_head.weight", &lm_kd, &lm_ok);
+    if lm_ok {
+        mw.lm_head = WeightMat { kind: lm_kd, data: lm_p, rows: cfg.vocab_size, cols: cfg.dim };
+    } else {
+        mw.lm_head = mw.embed_tokens;
+    }
+
+    mw.layers = cast(alloc_aligned64(cfg.n_layers * sizeof(LayerWeights)), *LayerWeights);
+    mem_zero(cast(mw.layers, *u8), cfg.n_layers * sizeof(LayerWeights));
+
+    var l: u64 = 0;
+    while l < cfg.n_layers {
+        var n_in: ByteBuf = st_layer_name(l, "input_layernorm.weight");
+        var n_po: ByteBuf = st_layer_name(l, "post_attention_layernorm.weight");
+        var n_wq: ByteBuf = st_layer_name(l, "self_attn.q_proj.weight");
+        var n_wk: ByteBuf = st_layer_name(l, "self_attn.k_proj.weight");
+        var n_wv: ByteBuf = st_layer_name(l, "self_attn.v_proj.weight");
+        var n_wo: ByteBuf = st_layer_name(l, "self_attn.o_proj.weight");
+        var n_wg: ByteBuf = st_layer_name(l, "mlp.gate_proj.weight");
+        var n_wu: ByteBuf = st_layer_name(l, "mlp.up_proj.weight");
+        var n_wd: ByteBuf = st_layer_name(l, "mlp.down_proj.weight");
+
+        mw.layers[l].input_norm = st_require_norm(&mw.mf, n_in.data, cfg.dim);
+        mw.layers[l].post_norm  = st_require_norm(&mw.mf, n_po.data, cfg.dim);
+        mw.layers[l].wq         = st_require_mat(&mw.mf, n_wq.data, cfg.q_dim, cfg.dim);
+        mw.layers[l].wk         = st_require_mat(&mw.mf, n_wk.data, cfg.kv_dim, cfg.dim);
+        mw.layers[l].wv         = st_require_mat(&mw.mf, n_wv.data, cfg.kv_dim, cfg.dim);
+        mw.layers[l].wo         = st_require_mat(&mw.mf, n_wo.data, cfg.dim, cfg.q_dim);
+        mw.layers[l].w_gate     = st_require_mat(&mw.mf, n_wg.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_up       = st_require_mat(&mw.mf, n_wu.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_down     = st_require_mat(&mw.mf, n_wd.data, cfg.dim, cfg.ffn_dim);
+
+        if cfg.has_qk_norm {
+            var n_qn: ByteBuf = st_layer_name(l, "self_attn.q_norm.weight");
+            var n_kn: ByteBuf = st_layer_name(l, "self_attn.k_norm.weight");
+            mw.layers[l].q_norm = st_require_norm(&mw.mf, n_qn.data, cfg.head_dim);
+            mw.layers[l].k_norm = st_require_norm(&mw.mf, n_kn.data, cfg.head_dim);
+            bytebuf_destroy(&n_qn);
+            bytebuf_destroy(&n_kn);
+        }
+
+        bytebuf_destroy(&n_in); bytebuf_destroy(&n_po);
+        bytebuf_destroy(&n_wq); bytebuf_destroy(&n_wk); bytebuf_destroy(&n_wv); bytebuf_destroy(&n_wo);
+        bytebuf_destroy(&n_wg); bytebuf_destroy(&n_wu); bytebuf_destroy(&n_wd);
+        l += 1;
+    }
+    return mw;
+}

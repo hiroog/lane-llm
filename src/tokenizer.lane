@@ -1,0 +1,225 @@
+// src/tokenizer.lane — Unified UTF-8 BPE Tokenizer (loads from LTKN binary OR GGUF embedded vocab!)
+import "std/mem.lane";
+import "std/io.lane";
+import "mmap.lane";
+import "gguf.lane";
+
+const MERGE_HT_SIZE: u64 = 524288;
+const MERGE_HT_MASK: u64 = 524287;
+
+struct MergeSlot {
+    key: u64,
+    rank: u32,
+    merged: u32,
+}
+
+struct TokEntry {
+    ptr: *const u8,
+    len: u32,
+}
+
+struct Tokenizer {
+    raw_buf: *u8,        // owned buffer when loaded from LTKN file (null for GGUF mmap)
+    vocab_size: u32,
+    byte_to_id: [u32; 256],
+    entries: *TokEntry,  // [vocab_size]
+    ht: *MergeSlot,      // [MERGE_HT_SIZE]
+}
+
+fn tok_hash_u64(key: u64) -> u64 {
+    var x: u64 = key;
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EB;
+    x ^= x >> 31;
+    return x & MERGE_HT_MASK;
+}
+
+fn tok_ht_init() -> *MergeSlot {
+    let ht: *MergeSlot = cast(alloc_aligned64(MERGE_HT_SIZE * sizeof(MergeSlot)), *MergeSlot);
+    let empty_k: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    var k: u64 = 0;
+    while k < MERGE_HT_SIZE { ht[k].key = empty_k; k += 1; }
+    return ht;
+}
+
+fn tok_ht_insert(ht: *MergeSlot, a: u32, b: u32, rank: u32, merged: u32) -> void {
+    let key: u64 = (cast(a, u64) << 32) | cast(b, u64);
+    let empty_k: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    var slot: u64 = tok_hash_u64(key);
+    loop {
+        if ht[slot].key == empty_k {
+            ht[slot].key = key;
+            ht[slot].rank = rank;
+            ht[slot].merged = merged;
+            return;
+        }
+        slot = (slot + 1) & MERGE_HT_MASK;
+    }
+}
+
+fn tok_load_ltkn(path: *const u8) -> Tokenizer {
+    var t: Tokenizer;
+    mem_zero(cast(&t, *u8), sizeof(Tokenizer));
+    var fsz: u64 = 0;
+    let buf: *u8 = io_read_file(path, &fsz);
+    if buf == null || fsz < 16 || !mem_eq(buf, "LTKN", 4) {
+        printf("lane-llm error: cannot load LTKN tokenizer '%s'\n", path);
+        exit(1);
+    }
+    let hdr: *const u32 = cast(ptr_add(buf, 4), *const u32);
+    t.raw_buf = buf;
+    t.vocab_size = hdr[0];
+    let n_merges: u32 = hdr[1];
+
+    let b2i_off: u64 = 16;
+    let off_tbl_off: u64 = b2i_off + 256 * 4;
+    let merges_off: u64 = off_tbl_off + cast(t.vocab_size, u64) * 8;
+    let blob_off: u64 = merges_off + cast(n_merges, u64) * 12;
+
+    let b2i: *const u32 = cast(ptr_add(buf, b2i_off), *const u32);
+    var bi: u64 = 0;
+    while bi < 256 { t.byte_to_id[bi] = b2i[bi]; bi += 1; }
+
+    let offsets: *const u32 = cast(ptr_add(buf, off_tbl_off), *const u32);
+    let blob: *const u8 = ptr_add(buf, blob_off);
+    t.entries = cast(alloc_aligned64(cast(t.vocab_size, u64) * sizeof(TokEntry)), *TokEntry);
+    var v: u64 = 0;
+    while v < cast(t.vocab_size, u64) {
+        t.entries[v] = TokEntry {
+            ptr: ptr_add(blob, cast(offsets[v * 2 + 0], u64)),
+            len: offsets[v * 2 + 1],
+        };
+        v += 1;
+    }
+
+    t.ht = tok_ht_init();
+    let merges: *const u32 = cast(ptr_add(buf, merges_off), *const u32);
+    var r: u32 = 0;
+    while r < n_merges {
+        tok_ht_insert(t.ht, merges[cast(r, u64) * 3 + 0], merges[cast(r, u64) * 3 + 1], r, merges[cast(r, u64) * 3 + 2]);
+        r += 1;
+    }
+    return t;
+}
+
+// Load tokenizer directly from GGUF embedded `tokenizer.ggml.tokens` (zero-copy mmap!)
+fn tok_load_from_gguf(mf: *const MappedFile, vs: *const GgufVocabSlice) -> Tokenizer {
+    var t: Tokenizer;
+    mem_zero(cast(&t, *u8), sizeof(Tokenizer));
+    if !vs.has_tokens || vs.n_tokens == 0 {
+        printf("lane-llm error: GGUF file has no embedded tokenizer.ggml.tokens\n");
+        exit(1);
+    }
+    t.vocab_size = cast(vs.n_tokens, u32);
+    t.entries = cast(alloc_aligned64(vs.n_tokens * sizeof(TokEntry)), *TokEntry);
+    t.ht = tok_ht_init();
+
+    var r: GgufReader = GgufReader { data: mf.data, size: mf.size, pos: vs.tokens_pos };
+    var v: u64 = 0;
+    while v < vs.n_tokens {
+        var sl: u64 = 0;
+        let sp: *const u8 = gr_read_str(&r, &sl);
+        t.entries[v] = TokEntry { ptr: sp, len: cast(sl, u32) };
+        if sl == 1 {
+            t.byte_to_id[cast(sp[0], u64)] = cast(v, u32);
+        }
+        v += 1;
+    }
+    return t;
+}
+
+fn tok_free(t: *Tokenizer) -> void {
+    if t.ht != null { free_aligned64(cast(t.ht, *u8)); t.ht = null; }
+    if t.entries != null { free_aligned64(cast(t.entries, *u8)); t.entries = null; }
+    if t.raw_buf != null { free_bytes(t.raw_buf); t.raw_buf = null; }
+}
+
+fn tok_lookup_merge(t: *const Tokenizer, a: u32, b: u32, merged_out: *u32) -> u32 {
+    let key: u64 = (cast(a, u64) << 32) | cast(b, u64);
+    let empty_k: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    var slot: u64 = tok_hash_u64(key);
+    loop {
+        let sk: u64 = t.ht[slot].key;
+        if sk == empty_k { return 0xFFFF_FFFF; }
+        if sk == key {
+            *merged_out = t.ht[slot].merged;
+            return t.ht[slot].rank;
+        }
+        slot = (slot + 1) & MERGE_HT_MASK;
+    }
+    return 0xFFFF_FFFF;
+}
+
+fn tok_decode(t: *const Tokenizer, id: u32, out_len: *u64) -> *const u8 {
+    if id >= t.vocab_size { *out_len = 0; return ""; }
+    let e: TokEntry = t.entries[cast(id, u64)];
+    *out_len = cast(e.len, u64);
+    return e.ptr;
+}
+
+fn tok_encode_segment(
+    t: *const Tokenizer, data: *const u8, len: u64,
+    out_ids: *u32, out_cnt: *u64, max_out: u64,
+) -> void {
+    if len == 0 { return; }
+    var buf: [u32; 1024];
+    var n: u64 = min(len, 1024);
+    var i: u64 = 0;
+    while i < n { buf[i] = t.byte_to_id[cast(data[i], u64)]; i += 1; }
+
+    loop {
+        if n < 2 { break; }
+        var best_rank: u32 = 0xFFFF_FFFF;
+        var best_pos: u64 = 0;
+        var best_merged: u32 = 0;
+        var p: u64 = 0;
+        while p + 1 < n {
+            var m_id: u32 = 0;
+            let rk: u32 = tok_lookup_merge(t, buf[p], buf[p + 1], &m_id);
+            if rk < best_rank { best_rank = rk; best_pos = p; best_merged = m_id; }
+            p += 1;
+        }
+        if best_rank == 0xFFFF_FFFF { break; }
+        buf[best_pos] = best_merged;
+        var s: u64 = best_pos + 1;
+        while s + 1 < n { buf[s] = buf[s + 1]; s += 1; }
+        n -= 1;
+    }
+    var k: u64 = 0;
+    while k < n && *out_cnt < max_out {
+        out_ids[*out_cnt] = buf[k];
+        *out_cnt += 1;
+        k += 1;
+    }
+}
+
+fn tok_encode(
+    t: *const Tokenizer, text: *const u8, text_len: u64,
+    out_ids: *u32, out_cnt: *u64, max_out: u64,
+) -> void {
+    var seg_start: u64 = 0;
+    var i: u64 = 0;
+    while i < text_len {
+        let c: u8 = text[i];
+        if c == '\n' {
+            if i > seg_start {
+                tok_encode_segment(t, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
+            }
+            let nl_start: u64 = i;
+            while i < text_len && text[i] == '\n' { i += 1; }
+            tok_encode_segment(t, ptr_add(text, nl_start), i - nl_start, out_ids, out_cnt, max_out);
+            seg_start = i;
+        } else if c == ' ' && i > seg_start {
+            tok_encode_segment(t, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
+            seg_start = i;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if text_len > seg_start {
+        tok_encode_segment(t, ptr_add(text, seg_start), text_len - seg_start, out_ids, out_cnt, max_out);
+    }
+}

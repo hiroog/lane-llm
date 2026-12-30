@@ -1,0 +1,238 @@
+// src/config.lane — Dynamic Model Configuration & Multi-Precision Weight Descriptors
+// Zero hardcoded dimensions: works across Qwen3 (0.6B/1.7B/4B/8B/14B), Qwen2.5, and LLaMA-3!
+import "std/mem.lane";
+import "std/io.lane";
+import "mmap.lane";
+
+extern "C" fn atof(s: *const u8) -> f64;
+
+enum WeightKind: u8 {
+    F32 = 0,
+    F16 = 1,
+    BF16 = 2,
+    Q8_0_LANE = 3,  // 64B-aligned cache-optimal Q8_0 (in_dim i8 + in_dim/32 bf16 scales)
+    Q4_1_LANE = 4,  // 64B-aligned asymmetric Q4_1 (in_dim/2 u8 + in_dim/32 bf16 scales + mins)
+    GGUF_Q4_0 = 5,  // Standard llama.cpp Q4_0 block (2B f16 scale + 16B nibbles = 18B / 32)
+    GGUF_Q8_0 = 6,  // Standard llama.cpp Q8_0 block (2B f16 scale + 32B i8 = 34B / 32)
+}
+
+enum ArchKind: u8 {
+    Qwen3 = 0,
+    Qwen2 = 1,
+    Llama = 2,
+}
+
+struct WeightMat {
+    kind: WeightKind,
+    data: *const u8,
+    rows: u64,
+    cols: u64,
+}
+
+struct NormVec {
+    kind: WeightKind, // F32, BF16, or F16
+    data: *const u8,
+    len: u64,
+}
+
+struct ModelConfig {
+    arch: ArchKind,
+    vocab_size: u64,
+    dim: u64,
+    n_layers: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    q_dim: u64,     // n_heads * head_dim
+    kv_dim: u64,    // n_kv_heads * head_dim
+    ffn_dim: u64,
+    max_seq: u64,
+    rms_eps: f32,
+    rope_theta: f32,
+    has_qk_norm: bool,
+    rope_neox: bool, // true for Qwen2/Qwen3 (split-half), false for LLaMA (interleaved)
+    tie_embeddings: bool,
+    bos_token_id: u32,
+    eos_token_id: u32,
+    eos_token_id2: u32,
+    think_open_id: u32,
+    think_close_id: u32,
+    im_start_id: u32,
+}
+
+struct LayerWeights {
+    input_norm: NormVec,
+    post_norm: NormVec,
+    q_norm: NormVec,
+    k_norm: NormVec,
+    wq: WeightMat,
+    wk: WeightMat,
+    wv: WeightMat,
+    wo: WeightMat,
+    w_gate: WeightMat,
+    w_up: WeightMat,
+    w_down: WeightMat,
+}
+
+struct ModelWeights {
+    cfg: ModelConfig,
+    mf: MappedFile,
+    embed_tokens: WeightMat,
+    lm_head: WeightMat,
+    final_norm: NormVec,
+    layers: *LayerWeights, // dynamically allocated [cfg.n_layers]
+    quant_slab: *u8,       // optional on-the-fly quantized slab (Q8_0_LANE or Q4_1_LANE)
+    quant_slab_bytes: u64,
+}
+
+fn config_default_qwen3() -> ModelConfig {
+    var c: ModelConfig;
+    mem_zero(cast(&c, *u8), sizeof(ModelConfig));
+    c.arch = ArchKind.Qwen3;
+    c.vocab_size = 151936;
+    c.dim = 1024;
+    c.n_layers = 28;
+    c.n_heads = 16;
+    c.n_kv_heads = 8;
+    c.head_dim = 128;
+    c.q_dim = 2048;
+    c.kv_dim = 1024;
+    c.ffn_dim = 3072;
+    c.max_seq = 2048;
+    c.rms_eps = 1e-6;
+    c.rope_theta = 1000000.0;
+    c.has_qk_norm = true;
+    c.rope_neox = true;
+    c.tie_embeddings = true;
+    c.bos_token_id = 151643;
+    c.eos_token_id = 151645;
+    c.eos_token_id2 = 151643;
+    c.think_open_id = 151667;
+    c.think_close_id = 151668;
+    c.im_start_id = 151644;
+    return c;
+}
+
+fn json_find_u64(buf: *const u8, len: u64, key: *const u8, found: *bool) -> u64 {
+    *found = false;
+    var pat: ByteBuf = bytebuf_create(64);
+    bytebuf_push(&pat, '"');
+    bytebuf_append_cstr(&pat, key);
+    bytebuf_push(&pat, '"');
+    let kpos: i64 = str_find_substr(buf, len, 0, pat.data, pat.len);
+    let plen: u64 = pat.len;
+    bytebuf_destroy(&pat);
+    if kpos < 0 { return 0; }
+    var i: u64 = cast(kpos, u64) + plen;
+    while i < len && buf[i] != ':' { i += 1; }
+    if i >= len { return 0; }
+    i += 1;
+    while i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r') { i += 1; }
+    if i >= len || buf[i] < '0' || buf[i] > '9' { return 0; }
+    var v: u64 = 0;
+    while i < len && buf[i] >= '0' && buf[i] <= '9' {
+        v = v * 10 + cast(buf[i] - '0', u64);
+        i += 1;
+    }
+    *found = true;
+    return v;
+}
+
+fn json_find_f64(buf: *const u8, len: u64, key: *const u8, found: *bool) -> f64 {
+    *found = false;
+    var pat: ByteBuf = bytebuf_create(64);
+    bytebuf_push(&pat, '"');
+    bytebuf_append_cstr(&pat, key);
+    bytebuf_push(&pat, '"');
+    let kpos: i64 = str_find_substr(buf, len, 0, pat.data, pat.len);
+    let plen: u64 = pat.len;
+    bytebuf_destroy(&pat);
+    if kpos < 0 { return 0.0; }
+    var i: u64 = cast(kpos, u64) + plen;
+    while i < len && buf[i] != ':' { i += 1; }
+    if i >= len { return 0.0; }
+    i += 1;
+    while i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r') { i += 1; }
+    var num_buf: [u8; 64];
+    var n: u64 = 0;
+    while i < len && n < 60 {
+        let c: u8 = buf[i];
+        if (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' {
+            num_buf[n] = c; n += 1; i += 1;
+        } else { break; }
+    }
+    if n == 0 { return 0.0; }
+    num_buf[n] = '\0';
+    *found = true;
+    return atof(&num_buf[0]);
+}
+
+fn json_find_bool(buf: *const u8, len: u64, key: *const u8, found: *bool) -> bool {
+    *found = false;
+    var pat: ByteBuf = bytebuf_create(64);
+    bytebuf_push(&pat, '"');
+    bytebuf_append_cstr(&pat, key);
+    bytebuf_push(&pat, '"');
+    let kpos: i64 = str_find_substr(buf, len, 0, pat.data, pat.len);
+    let plen: u64 = pat.len;
+    bytebuf_destroy(&pat);
+    if kpos < 0 { return false; }
+    var i: u64 = cast(kpos, u64) + plen;
+    while i < len && buf[i] != ':' { i += 1; }
+    if i >= len { return false; }
+    i += 1;
+    while i < len && (buf[i] == ' ' || buf[i] == '\t') { i += 1; }
+    if i + 4 <= len && mem_eq(ptr_add(buf, i), "true", 4) { *found = true; return true; }
+    if i + 5 <= len && mem_eq(ptr_add(buf, i), "false", 5) { *found = true; return false; }
+    return false;
+}
+
+fn config_load_json(path: *const u8) -> ModelConfig {
+    var cfg: ModelConfig = config_default_qwen3();
+    var flen: u64 = 0;
+    let buf: *u8 = io_read_file(path, &flen);
+    if buf == null {
+        printf("lane-llm error: cannot open config '%s'\n", path);
+        exit(1);
+    }
+
+    if str_find_substr(buf, flen, 0, "\"qwen3\"", 7) >= 0 {
+        cfg.arch = ArchKind.Qwen3; cfg.has_qk_norm = true; cfg.rope_neox = true;
+    } else if str_find_substr(buf, flen, 0, "\"qwen2\"", 7) >= 0 {
+        cfg.arch = ArchKind.Qwen2; cfg.has_qk_norm = false; cfg.rope_neox = true;
+    } else if str_find_substr(buf, flen, 0, "\"llama\"", 7) >= 0 {
+        cfg.arch = ArchKind.Llama; cfg.has_qk_norm = false; cfg.rope_neox = false;
+    }
+
+    var ok: bool = false;
+    var v: u64 = 0;
+    v = json_find_u64(buf, flen, "vocab_size", &ok); if ok { cfg.vocab_size = v; }
+    v = json_find_u64(buf, flen, "hidden_size", &ok); if ok { cfg.dim = v; }
+    v = json_find_u64(buf, flen, "num_hidden_layers", &ok); if ok { cfg.n_layers = v; }
+    v = json_find_u64(buf, flen, "num_attention_heads", &ok); if ok { cfg.n_heads = v; }
+    v = json_find_u64(buf, flen, "num_key_value_heads", &ok); if ok { cfg.n_kv_heads = v; }
+    v = json_find_u64(buf, flen, "intermediate_size", &ok); if ok { cfg.ffn_dim = v; }
+    v = json_find_u64(buf, flen, "head_dim", &ok);
+    if ok { cfg.head_dim = v; } else { cfg.head_dim = cfg.dim / cfg.n_heads; }
+    cfg.q_dim = cfg.n_heads * cfg.head_dim;
+    cfg.kv_dim = cfg.n_kv_heads * cfg.head_dim;
+
+    v = json_find_u64(buf, flen, "bos_token_id", &ok); if ok { cfg.bos_token_id = cast(v, u32); }
+    v = json_find_u64(buf, flen, "eos_token_id", &ok); if ok { cfg.eos_token_id = cast(v, u32); }
+
+    let eps: f64 = json_find_f64(buf, flen, "rms_norm_eps", &ok);
+    if ok { cfg.rms_eps = cast(eps, f32); }
+    let th: f64 = json_find_f64(buf, flen, "rope_theta", &ok);
+    if ok { cfg.rope_theta = cast(th, f32); }
+    let tie: bool = json_find_bool(buf, flen, "tie_word_embeddings", &ok);
+    if ok { cfg.tie_embeddings = tie; }
+
+    free_bytes(buf);
+    return cfg;
+}
+
+fn model_weights_free(mw: *ModelWeights) -> void {
+    if mw.quant_slab != null { free_aligned64(mw.quant_slab); mw.quant_slab = null; }
+    if mw.layers != null { free_aligned64(cast(mw.layers, *u8)); mw.layers = null; }
+    unmap_file(&mw.mf);
+}

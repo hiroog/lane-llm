@@ -1,0 +1,11 @@
+bin/*.exe
+bin/lane-llm
+*.o
+*.obj
+*.ll
+*.s
+*.gguf
+*.safetensors
+*.lq4
+models/
+__pycache__/

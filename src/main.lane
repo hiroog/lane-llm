@@ -1,0 +1,426 @@
+// src/main.lane — lane-llm v0.1: 100% Pure-Lane High-Performance Local LLM Engine
+// Features:
+//   - Native GGUF v2/v3 AND Safetensors+config.json zero-copy mmap loaders
+//   - 8-token Batch Prefill GEMM + Multi-Precision Decode (BF16 / Q8_0 / Q4_1 / GGUF Q4_0 & Q8_0)
+//   - Interactive Multi-Turn UTF-8 Japanese/English Chat (`--chat`) via Win32 ReadConsoleW / POSIX stdin
+//   - Standardized Prefill + Decode Benchmark (`--bench`)
+import "std/mem.lane";
+import "std/io.lane";
+import "std/time.lane";
+import "std/thread.lane";
+import "mmap.lane";
+import "config.lane";
+import "safetensors.lane";
+import "gguf.lane";
+import "tokenizer.lane";
+import "quant.lane";
+import "kernels.lane";
+import "transformer.lane";
+import "sampler.lane";
+
+extern "C" fn fflush(stream: *u8) -> i32;
+extern "C" fn atoi(s: *const u8) -> i32;
+
+// ==================== Cross-Platform UTF-8 Console I/O ====================
+
+@cfg(windows)
+extern "C" fn SetConsoleOutputCP(cp: u32) -> i32;
+@cfg(windows)
+extern "C" fn SetConsoleCP(cp: u32) -> i32;
+@cfg(windows)
+extern "C" fn GetStdHandle(id: i32) -> *u8;
+@cfg(windows)
+extern "C" fn WriteFile(h: *u8, buf: *const u8, len: u32, written: *u32, ov: *u8) -> i32;
+@cfg(windows)
+extern "C" fn ReadConsoleW(h: *u8, buf: *u16, nchars: u32, read_out: *u32, ctrl: *u8) -> i32;
+@cfg(windows)
+extern "C" fn ReadFile(h: *u8, buf: *u8, len: u32, read_out: *u32, ov: *u8) -> i32;
+@cfg(windows)
+extern "C" fn WideCharToMultiByte(
+    cp: u32, flags: u32, wide: *const u16, wlen: i32,
+    mb: *u8, mblen: i32, def_ch: *const u8, used_def: *i32,
+) -> i32;
+
+@cfg(windows)
+fn console_init_utf8() -> void {
+    SetConsoleOutputCP(65001);
+    SetConsoleCP(65001);
+}
+
+@cfg(windows)
+fn stdout_write(data: *const u8, len: u64) -> void {
+    if len == 0 { return; }
+    let h: *u8 = GetStdHandle(-11);
+    var wr: u32 = 0;
+    WriteFile(h, data, cast(len, u32), &wr, null);
+}
+
+@cfg(windows)
+fn stdin_read_utf8_line(out_buf: *u8, max_bytes: u64) -> i64 {
+    let h: *u8 = GetStdHandle(-10); // STD_INPUT_HANDLE
+    var wbuf: [u16; 1024];
+    var nread: u32 = 0;
+    // Try ReadConsoleW first (interactive PowerShell -> lossless UTF-16 -> UTF-8!)
+    if ReadConsoleW(h, &wbuf[0], 1020, &nread, null) != 0 {
+        if nread == 0 { return -1; }
+        let nb: i32 = WideCharToMultiByte(65001, 0, &wbuf[0], cast(nread, i32), out_buf, cast(max_bytes - 1, i32), null, null);
+        if nb < 0 { return -1; }
+        var ln: u64 = cast(nb, u64);
+        while ln > 0 && (out_buf[ln - 1] == '\n' || out_buf[ln - 1] == '\r') { ln -= 1; }
+        out_buf[ln] = '\0';
+        return cast(ln, i64);
+    }
+    // Piped stdin fallback: read UTF-8 line byte-by-byte
+    var ln: u64 = 0;
+    var ch: u8 = 0;
+    var r: u32 = 0;
+    while ln + 1 < max_bytes {
+        if ReadFile(h, &ch, 1, &r, null) == 0 || r == 0 {
+            if ln == 0 { return -1; }
+            break;
+        }
+        if ch == '\n' { break; }
+        if ch != '\r' { out_buf[ln] = ch; ln += 1; }
+    }
+    out_buf[ln] = '\0';
+    return cast(ln, i64);
+}
+
+@cfg(posix)
+extern "C" fn write(fd: i32, buf: *const u8, count: u64) -> i64;
+@cfg(posix)
+extern "C" fn read(fd: i32, buf: *u8, count: u64) -> i64;
+
+@cfg(posix)
+fn console_init_utf8() -> void {}
+
+@cfg(posix)
+fn stdout_write(data: *const u8, len: u64) -> void {
+    if len == 0 { return; }
+    write(1, data, len);
+}
+
+@cfg(posix)
+fn stdin_read_utf8_line(out_buf: *u8, max_bytes: u64) -> i64 {
+    var ln: u64 = 0;
+    var ch: u8 = 0;
+    while ln + 1 < max_bytes {
+        let r: i64 = read(0, &ch, 1);
+        if r <= 0 {
+            if ln == 0 { return -1; }
+            break;
+        }
+        if ch == '\n' { break; }
+        if ch != '\r' { out_buf[ln] = ch; ln += 1; }
+    }
+    out_buf[ln] = '\0';
+    return cast(ln, i64);
+}
+
+// ==================== Prompt Formatting & Generation Loop ====================
+
+fn append_user_turn(
+    cfg: *const ModelConfig, tok: *const Tokenizer,
+    user_text: *const u8, enable_think: bool, is_first_turn: bool,
+    out_ids: *u32, max_out: u64,
+) -> u64 {
+    var cnt: u64 = 0;
+    if !is_first_turn {
+        tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
+    }
+    out_ids[cnt] = cfg.im_start_id; cnt += 1;
+    tok_encode(tok, "user\n", 5, out_ids, &cnt, max_out);
+    tok_encode(tok, user_text, cstr_len(user_text), out_ids, &cnt, max_out);
+    out_ids[cnt] = cfg.eos_token_id; cnt += 1;
+    tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
+    out_ids[cnt] = cfg.im_start_id; cnt += 1;
+    tok_encode(tok, "assistant\n", 10, out_ids, &cnt, max_out);
+    if cfg.arch == ArchKind.Qwen3 && !enable_think {
+        out_ids[cnt] = cfg.think_open_id; cnt += 1;
+        tok_encode(tok, "\n\n", 2, out_ids, &cnt, max_out);
+        out_ids[cnt] = cfg.think_close_id; cnt += 1;
+        tok_encode(tok, "\n\n", 2, out_ids, &cnt, max_out);
+    }
+    return cnt;
+}
+
+fn calc_active_weight_bytes_gb(mw: *const ModelWeights) -> f64 {
+    let c: *const ModelConfig = &mw.cfg;
+    let l0: *const LayerWeights = &mw.layers[0];
+    let per_layer: u64 =
+        mat_storage_bytes(l0.wq.kind, l0.wq.rows, l0.wq.cols) +
+        mat_storage_bytes(l0.wk.kind, l0.wk.rows, l0.wk.cols) +
+        mat_storage_bytes(l0.wv.kind, l0.wv.rows, l0.wv.cols) +
+        mat_storage_bytes(l0.wo.kind, l0.wo.rows, l0.wo.cols) +
+        mat_storage_bytes(l0.w_gate.kind, l0.w_gate.rows, l0.w_gate.cols) +
+        mat_storage_bytes(l0.w_up.kind, l0.w_up.rows, l0.w_up.cols) +
+        mat_storage_bytes(l0.w_down.kind, l0.w_down.rows, l0.w_down.cols);
+    let lm_b: u64 = mat_storage_bytes(mw.lm_head.kind, mw.lm_head.rows, mw.lm_head.cols);
+    return cast(per_layer * c.n_layers + lm_b, f64) / 1e9;
+}
+
+fn weight_kind_name(k: WeightKind) -> *const u8 {
+    switch k {
+        case WeightKind.F32: { return "F32"; }
+        case WeightKind.F16: { return "F16"; }
+        case WeightKind.BF16: { return "BF16"; }
+        case WeightKind.Q8_0_LANE: { return "Q8_0"; }
+        case WeightKind.Q4_1_LANE: { return "Q4_1"; }
+        case WeightKind.GGUF_Q4_0: { return "GGUF_Q4_0"; }
+        case WeightKind.GGUF_Q8_0: { return "GGUF_Q8_0"; }
+    }
+    return "?";
+}
+
+fn run_turn(
+    mw: *const ModelWeights, tok: *const Tokenizer, s: *RunState,
+    pool: *ThreadPool, nt: u64, sc: *SamplerConfig,
+    user_text: *const u8, enable_think: bool, max_tokens: u64,
+    pos_io: *u64, is_first: bool,
+) -> void {
+    let c: *const ModelConfig = &mw.cfg;
+    var prompt_ids: [u32; 2048];
+    let n_prompt: u64 = append_user_turn(c, tok, user_text, enable_think, is_first, &prompt_ids[0], 2048);
+
+    if *pos_io + n_prompt + 4 >= c.max_seq {
+        printf("\n[context full — resetting KV cache]\n");
+        *pos_io = 0;
+    }
+
+    // 1. Batch Prefill (8 tokens at a time!)
+    let t_pf0: f64 = time_now_ms();
+    transformer_forward_batch(mw, s, pool, nt, &prompt_ids[0], n_prompt, *pos_io, true);
+    let pf_ms: f64 = time_now_ms() - t_pf0;
+    *pos_io += n_prompt;
+
+    // 2. Autoregressive Decode
+    var recent: [u32; 64];
+    var n_recent: u64 = 0;
+    var next_tok: u32 = sample_token(s.logits, c.vocab_size, sc, &recent[0], n_recent);
+    var gen_cnt: u64 = 0;
+    let t_dec0: f64 = time_now_ms();
+
+    while gen_cnt < max_tokens && *pos_io < c.max_seq {
+        if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
+            // Feed EOS into KV cache so multi-turn history stays exact
+            var eos_arr: [u32; 1];
+            eos_arr[0] = next_tok;
+            transformer_forward_batch(mw, s, pool, nt, &eos_arr[0], 1, *pos_io, false);
+            *pos_io += 1;
+            break;
+        }
+        var plen: u64 = 0;
+        let piece: *const u8 = tok_decode(tok, next_tok, &plen);
+        stdout_write(piece, plen);
+        recent[n_recent & 63] = next_tok;
+        if n_recent < 64 { n_recent += 1; }
+        gen_cnt += 1;
+
+        if gen_cnt >= max_tokens { break; }
+        var cur_arr: [u32; 1];
+        cur_arr[0] = next_tok;
+        transformer_forward_batch(mw, s, pool, nt, &cur_arr[0], 1, *pos_io, true);
+        *pos_io += 1;
+        next_tok = sample_token(s.logits, c.vocab_size, sc, &recent[0], min(n_recent, 64));
+    }
+    let dec_ms: f64 = time_now_ms() - t_dec0;
+
+    let pf_tps: f64 = cast(n_prompt, f64) / (pf_ms * 1e-3);
+    let dec_steps: u64 = select(gen_cnt > 1, gen_cnt - 1, 1);
+    let dec_tps: f64 = cast(dec_steps, f64) / (dec_ms * 1e-3);
+    let ms_tok: f64 = dec_ms / cast(dec_steps, f64);
+    let bw_gbs: f64 = (calc_active_weight_bytes_gb(mw) * cast(dec_steps, f64)) / (dec_ms * 1e-3);
+
+    printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok, %.1f GB/s)]\n",
+        n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, bw_gbs);
+    fflush(null);
+}
+
+fn print_usage() -> void {
+    printf("lane-llm v0.1 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
+    printf("Usage:\n");
+    printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16]\n");
+    printf("           [--chat | --bench | --prompt-file <utf8.txt> | \"<prompt>\"]\n");
+    printf("           [--max-tokens N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    console_init_utf8();
+
+    var model_dir: *const u8 = "../lane/examples/qwen3/models";
+    var gguf_path: *const u8 = null;
+    var tok_override: *const u8 = null;
+    var prompt_file: *const u8 = null;
+    var prompt: *const u8 = "日本の四季の魅力について、3つのポイントで簡潔に教えてください。";
+    var prompt_buf: *u8 = null;
+    var quant_mode: u32 = 0; // 0=native/bf16, 1=q8, 2=q4
+    var chat_mode: bool = false;
+    var bench_mode: bool = false;
+    var gguf_info_only: bool = false;
+    var enable_think: bool = false;
+    var max_tokens: u64 = 160;
+    var req_threads: u64 = 0;
+    var sc: SamplerConfig = sampler_default();
+
+    var i: i32 = 1;
+    while i < argc {
+        let a: *const u8 = argv[i];
+        if cstr_eq(a, "-h") || cstr_eq(a, "--help") { print_usage(); return 0; }
+        else if cstr_eq(a, "--model") && i + 1 < argc { i += 1; model_dir = argv[i]; }
+        else if cstr_eq(a, "--gguf") && i + 1 < argc { i += 1; gguf_path = argv[i]; }
+        else if cstr_eq(a, "--tok") && i + 1 < argc { i += 1; tok_override = argv[i]; }
+        else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; }
+        else if cstr_eq(a, "--max-tokens") && i + 1 < argc { i += 1; max_tokens = cast(atoi(argv[i]), u64); }
+        else if cstr_eq(a, "--temp") && i + 1 < argc { i += 1; sc.temp = cast(atof(argv[i]), f32); }
+        else if cstr_eq(a, "--top-p") && i + 1 < argc { i += 1; sc.top_p = cast(atof(argv[i]), f32); }
+        else if cstr_eq(a, "--threads") && i + 1 < argc { i += 1; req_threads = cast(atoi(argv[i]), u64); }
+        else if cstr_eq(a, "--seed") && i + 1 < argc { i += 1; sc.rng = cast(atoi(argv[i]), u32); }
+        else if cstr_eq(a, "--q4") { quant_mode = 2; }
+        else if cstr_eq(a, "--q8") { quant_mode = 1; }
+        else if cstr_eq(a, "--bf16") { quant_mode = 0; }
+        else if cstr_eq(a, "--chat") { chat_mode = true; }
+        else if cstr_eq(a, "--bench") { bench_mode = true; }
+        else if cstr_eq(a, "--gguf-info") { gguf_info_only = true; }
+        else if cstr_eq(a, "--think") { enable_think = true; }
+        else if cstr_eq(a, "--no-think") { enable_think = false; }
+        else if cstr_ends_with(a, ".gguf") { gguf_path = a; }
+        else { prompt = a; }
+        i += 1;
+    }
+
+    if prompt_file != null {
+        var plen_f: u64 = 0;
+        prompt_buf = io_read_file(prompt_file, &plen_f);
+        if prompt_buf != null {
+            while plen_f > 0 && (prompt_buf[plen_f - 1] == '\n' || prompt_buf[plen_f - 1] == '\r') {
+                plen_f -= 1; prompt_buf[plen_f] = '\0';
+            }
+            prompt = prompt_buf;
+        }
+    }
+
+    let t_load0: f64 = time_now_ms();
+    var mw: ModelWeights;
+    var tok: Tokenizer;
+    var gvocab: GgufVocabSlice;
+    mem_zero(cast(&gvocab, *u8), sizeof(GgufVocabSlice));
+
+    if gguf_path != null {
+        mw = gguf_load_model(gguf_path, &gvocab);
+        if tok_override != null {
+            tok = tok_load_ltkn(tok_override);
+        } else {
+            tok = tok_load_from_gguf(&mw.mf, &gvocab);
+        }
+    } else {
+        var st_p: ByteBuf = path_join_cstr(model_dir, "model.safetensors");
+        var cf_p: ByteBuf = path_join_cstr(model_dir, "config.json");
+        var tk_p: ByteBuf = path_join_cstr(model_dir, "tokenizer.bin");
+        mw = safetensors_load_model(st_p.data, cf_p.data);
+        let eff_tok: *const u8 = select(tok_override != null, tok_override, tk_p.data);
+        tok = tok_load_ltkn(eff_tok);
+        bytebuf_destroy(&st_p); bytebuf_destroy(&cf_p); bytebuf_destroy(&tk_p);
+    }
+
+    let nt_cpus: u64 = thread_cpu_count();
+    let nt_def: u64 = select(quant_mode == 2, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
+    let nt: u64 = select(req_threads > 0, req_threads, nt_def);
+    var pool: ThreadPool = thread_pool_create(nt);
+
+    var quant_ms: f64 = 0.0;
+    if quant_mode == 1 {
+        let tq0: f64 = time_now_ms();
+        model_quantize_weights(&mw, WeightKind.Q8_0_LANE, &pool);
+        quant_ms = time_now_ms() - tq0;
+    } else if quant_mode == 2 {
+        let tq0: f64 = time_now_ms();
+        model_quantize_weights(&mw, WeightKind.Q4_1_LANE, &pool);
+        quant_ms = time_now_ms() - tq0;
+    }
+    var state: RunState = run_state_create(&mw.cfg);
+    let total_load_ms: f64 = time_now_ms() - t_load0;
+
+    printf("lane-llm v0.1 | %s | L=%llu D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms (quant %.1f ms) | %.1f MB\n",
+        weight_kind_name(mw.layers[0].wq.kind),
+        mw.cfg.n_layers, mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
+        nt, total_load_ms, quant_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
+    );
+    fflush(null);
+
+    if gguf_info_only {
+        // Verify forward pass on token 0 for synthetic GGUF self-test
+        var t0_arr: [u32; 1];
+        t0_arr[0] = 0;
+        transformer_forward_batch(&mw, &state, &pool, nt, &t0_arr[0], 1, 0, true);
+        let top_id: u32 = sample_argmax(state.logits, mw.cfg.vocab_size);
+        printf("GGUF forward OK: top_id=%u logit=%.4f\n", top_id, cast(state.logits[cast(top_id, u64)], f64));
+        thread_pool_destroy(&pool); run_state_free(&state); tok_free(&tok); model_weights_free(&mw);
+        return 0;
+    }
+
+    if bench_mode {
+        // Standardized 128-token Batch Prefill + 128-token Decode benchmark!
+        var bench_ids: [u32; 128];
+        var k: u64 = 0;
+        while k < 128 { bench_ids[k] = cast((k * 131 + 17) % mw.cfg.vocab_size, u32); k += 1; }
+        let t_pf0: f64 = time_now_ms();
+        transformer_forward_batch(&mw, &state, &pool, nt, &bench_ids[0], 128, 0, true);
+        let pf_ms: f64 = time_now_ms() - t_pf0;
+
+        var cur_tok: u32 = sample_argmax(state.logits, mw.cfg.vocab_size);
+        let t_dec0: f64 = time_now_ms();
+        var pos: u64 = 128;
+        k = 0;
+        while k < 128 {
+            var one: [u32; 1];
+            one[0] = cur_tok;
+            transformer_forward_batch(&mw, &state, &pool, nt, &one[0], 1, pos, true);
+            cur_tok = sample_argmax(state.logits, mw.cfg.vocab_size);
+            pos += 1;
+            k += 1;
+        }
+        let dec_ms: f64 = time_now_ms() - t_dec0;
+        let bw: f64 = (calc_active_weight_bytes_gb(&mw) * 128.0) / (dec_ms * 1e-3);
+        printf("BENCH (%s, %lluT):\n", weight_kind_name(mw.layers[0].wq.kind), nt);
+        printf("  Batch Prefill (128 tok, tile=8): %7.1f ms | %6.1f tok/s\n", pf_ms, 128.0 / (pf_ms * 1e-3));
+        printf("  Decode        (128 tok)        : %7.1f ms | %6.1f tok/s | %.2f ms/tok | %.1f GB/s\n",
+            dec_ms, 128.0 / (dec_ms * 1e-3), dec_ms / 128.0, bw);
+    } else if chat_mode {
+        printf("Interactive UTF-8 Chat Mode (type '/clear' to reset context, '/quit' to exit)\n");
+        var line: [u8; 4096];
+        var pos: u64 = 0;
+        var turn: u64 = 0;
+        loop {
+            printf("\nYou> ");
+            fflush(null);
+            let n: i64 = stdin_read_utf8_line(&line[0], 4096);
+            if n < 0 { break; }
+            if n == 0 { continue; }
+            if cstr_eq(&line[0], "/quit") || cstr_eq(&line[0], "exit") { break; }
+            if cstr_eq(&line[0], "/clear") {
+                pos = 0; turn = 0;
+                printf("[KV cache cleared]\n");
+                continue;
+            }
+            printf("AI> ");
+            fflush(null);
+            run_turn(&mw, &tok, &state, &pool, nt, &sc, &line[0], enable_think, max_tokens, &pos, turn == 0);
+            turn += 1;
+        }
+    } else {
+        printf("Prompt: ");
+        fflush(null);
+        stdout_write(prompt, cstr_len(prompt));
+        printf("\n---\n");
+        fflush(null);
+        var pos: u64 = 0;
+        run_turn(&mw, &tok, &state, &pool, nt, &sc, prompt, enable_think, max_tokens, &pos, true);
+    }
+
+    if prompt_buf != null { free_bytes(prompt_buf); }
+    thread_pool_destroy(&pool);
+    run_state_free(&state);
+    tok_free(&tok);
+    model_weights_free(&mw);
+    return 0;
+}

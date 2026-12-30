@@ -1,0 +1,395 @@
+// src/gguf.lane — 100% Pure-Lane Native GGUF v2/v3 Zero-Copy Loader
+// Parses GGUF binary header, metadata KV (arch, hyperparams, embedded BPE vocab/merges),
+// and tensor table directly on mmapped memory with ZERO conversion!
+import "std/mem.lane";
+import "std/io.lane";
+import "mmap.lane";
+import "config.lane";
+
+// Standard GGUF metadata value types
+const GGUF_TYPE_UINT8: u32   = 0;
+const GGUF_TYPE_INT8: u32    = 1;
+const GGUF_TYPE_UINT16: u32  = 2;
+const GGUF_TYPE_INT16: u32   = 3;
+const GGUF_TYPE_UINT32: u32  = 4;
+const GGUF_TYPE_INT32: u32   = 5;
+const GGUF_TYPE_FLOAT32: u32 = 6;
+const GGUF_TYPE_BOOL: u32    = 7;
+const GGUF_TYPE_STRING: u32  = 8;
+const GGUF_TYPE_ARRAY: u32   = 9;
+const GGUF_TYPE_UINT64: u32  = 10;
+const GGUF_TYPE_INT64: u32   = 11;
+const GGUF_TYPE_FLOAT64: u32 = 12;
+
+// Standard GGML tensor quantization IDs
+const GGML_TYPE_F32: u32  = 0;
+const GGML_TYPE_F16: u32  = 1;
+const GGML_TYPE_Q4_0: u32 = 2;
+const GGML_TYPE_Q8_0: u32 = 8;
+const GGML_TYPE_BF16: u32 = 30;
+
+struct GgufReader {
+    data: *const u8,
+    size: u64,
+    pos: u64,
+}
+
+fn gr_u8(r: *GgufReader) -> u8 {
+    let v: u8 = r.data[r.pos]; r.pos += 1; return v;
+}
+fn gr_u32(r: *GgufReader) -> u32 {
+    let v: u32 = *cast(ptr_add(r.data, r.pos), *const u32); r.pos += 4; return v;
+}
+fn gr_i32(r: *GgufReader) -> i32 {
+    let v: i32 = *cast(ptr_add(r.data, r.pos), *const i32); r.pos += 4; return v;
+}
+fn gr_u64(r: *GgufReader) -> u64 {
+    let v: u64 = *cast(ptr_add(r.data, r.pos), *const u64); r.pos += 8; return v;
+}
+fn gr_f32(r: *GgufReader) -> f32 {
+    let v: f32 = *cast(ptr_add(r.data, r.pos), *const f32); r.pos += 4; return v;
+}
+fn gr_f64(r: *GgufReader) -> f64 {
+    let v: f64 = *cast(ptr_add(r.data, r.pos), *const f64); r.pos += 8; return v;
+}
+
+fn gr_read_str(r: *GgufReader, len_out: *u64) -> *const u8 {
+    let n: u64 = gr_u64(r);
+    let p: *const u8 = ptr_add(r.data, r.pos);
+    r.pos += n;
+    *len_out = n;
+    return p;
+}
+
+fn gr_skip_val(r: *GgufReader, vtype: u32) -> void {
+    switch vtype {
+        case 0, 1, 7: { r.pos += 1; }
+        case 2, 3: { r.pos += 2; }
+        case 4, 5, 6: { r.pos += 4; }
+        case 10, 11, 12: { r.pos += 8; }
+        case 8: { let n: u64 = gr_u64(r); r.pos += n; }
+        case 9: {
+            let elem_ty: u32 = gr_u32(r);
+            let cnt: u64 = gr_u64(r);
+            var k: u64 = 0;
+            while k < cnt {
+                gr_skip_val(r, elem_ty);
+                k += 1;
+            }
+        }
+        default: {
+            printf("lane-llm error: unsupported GGUF value type %u\n", vtype);
+            exit(1);
+        }
+    }
+}
+
+fn gr_read_uint_any(r: *GgufReader, vtype: u32) -> u64 {
+    if vtype == GGUF_TYPE_UINT32 || vtype == GGUF_TYPE_INT32 { return cast(gr_u32(r), u64); }
+    if vtype == GGUF_TYPE_UINT64 || vtype == GGUF_TYPE_INT64 { return gr_u64(r); }
+    gr_skip_val(r, vtype);
+    return 0;
+}
+
+fn gr_read_float_any(r: *GgufReader, vtype: u32) -> f32 {
+    if vtype == GGUF_TYPE_FLOAT32 { return gr_f32(r); }
+    if vtype == GGUF_TYPE_FLOAT64 { return cast(gr_f64(r), f32); }
+    gr_skip_val(r, vtype);
+    return 0.0;
+}
+
+fn gguf_key_ends_with(k: *const u8, klen: u64, suffix: *const u8) -> bool {
+    let n: u64 = cstr_len(suffix);
+    if klen < n { return false; }
+    return mem_eq(ptr_add(k, klen - n), suffix, n);
+}
+
+fn gguf_key_eq(k: *const u8, klen: u64, lit: *const u8) -> bool {
+    let n: u64 = cstr_len(lit);
+    if klen != n { return false; }
+    return mem_eq(k, lit, n);
+}
+
+fn ggml_to_weight_kind(gt: u32) -> WeightKind {
+    if gt == GGML_TYPE_F32 { return WeightKind.F32; }
+    if gt == GGML_TYPE_F16 { return WeightKind.F16; }
+    if gt == GGML_TYPE_BF16 { return WeightKind.BF16; }
+    if gt == GGML_TYPE_Q4_0 { return WeightKind.GGUF_Q4_0; }
+    if gt == GGML_TYPE_Q8_0 { return WeightKind.GGUF_Q8_0; }
+    printf("lane-llm error: unsupported GGML tensor type %u (supported: F32/F16/BF16/Q4_0/Q8_0)\n", gt);
+    exit(1);
+    return WeightKind.BF16;
+}
+
+struct GgufTensorEntry {
+    name_ptr: *const u8,
+    name_len: u64,
+    n_dims: u32,
+    dim0: u64, // GGML dim0 = columns (in_dim)
+    dim1: u64, // GGML dim1 = rows (out_dim)
+    ggml_type: u32,
+    offset: u64,
+}
+
+struct GgufVocabSlice {
+    has_tokens: bool,
+    tokens_pos: u64,   // byte offset in GGUF where string array elements start
+    n_tokens: u64,
+    has_merges: bool,
+    merges_pos: u64,
+    n_merges: u64,
+}
+
+fn gguf_find_tensor(
+    entries: *const GgufTensorEntry,
+    n_tensors: u64,
+    name: *const u8,
+    found: *bool,
+) -> GgufTensorEntry {
+    let nlen: u64 = cstr_len(name);
+    var i: u64 = 0;
+    while i < n_tensors {
+        if entries[i].name_len == nlen && mem_eq(entries[i].name_ptr, name, nlen) {
+            *found = true;
+            return entries[i];
+        }
+        i += 1;
+    }
+    *found = false;
+    var empty: GgufTensorEntry;
+    mem_zero(cast(&empty, *u8), sizeof(GgufTensorEntry));
+    return empty;
+}
+
+fn gguf_layer_name(layer: u64, suffix: *const u8) -> ByteBuf {
+    var nm: ByteBuf = bytebuf_create(64);
+    bytebuf_append_cstr(&nm, "blk.");
+    bytebuf_append_u64(&nm, layer);
+    bytebuf_push(&nm, '.');
+    bytebuf_append_cstr(&nm, suffix);
+    bytebuf_push(&nm, '\0');
+    return nm;
+}
+
+fn gguf_bind_mat(
+    entries: *const GgufTensorEntry, n_tensors: u64,
+    data_base: *const u8, name: *const u8, rows: u64, cols: u64,
+) -> WeightMat {
+    var ok: bool = false;
+    let te: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, name, &ok);
+    if !ok {
+        printf("lane-llm error: missing GGUF tensor '%s'\n", name);
+        exit(1);
+    }
+    return WeightMat {
+        kind: ggml_to_weight_kind(te.ggml_type),
+        data: ptr_add(data_base, te.offset),
+        rows: rows,
+        cols: cols,
+    };
+}
+
+fn gguf_bind_norm(
+    entries: *const GgufTensorEntry, n_tensors: u64,
+    data_base: *const u8, name: *const u8, len: u64,
+) -> NormVec {
+    var ok: bool = false;
+    let te: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, name, &ok);
+    if !ok {
+        printf("lane-llm error: missing GGUF norm '%s'\n", name);
+        exit(1);
+    }
+    return NormVec {
+        kind: ggml_to_weight_kind(te.ggml_type),
+        data: ptr_add(data_base, te.offset),
+        len: len,
+    };
+}
+
+fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights {
+    var mw: ModelWeights;
+    mem_zero(cast(&mw, *u8), sizeof(ModelWeights));
+    mem_zero(cast(vocab_out, *u8), sizeof(GgufVocabSlice));
+    mw.cfg = config_default_qwen3();
+    mw.mf = map_file_readonly(path);
+
+    if mw.mf.size < 24 || !mem_eq(mw.mf.data, "GGUF", 4) {
+        printf("lane-llm error: '%s' is not a valid GGUF file\n", path);
+        exit(1);
+    }
+
+    var r: GgufReader = GgufReader { data: mw.mf.data, size: mw.mf.size, pos: 4 };
+    let version: u32 = gr_u32(&r);
+    if version != 2 && version != 3 {
+        printf("lane-llm error: unsupported GGUF version %u\n", version);
+        exit(1);
+    }
+    let n_tensors: u64 = gr_u64(&r);
+    let n_kv: u64 = gr_u64(&r);
+    var alignment: u64 = 32;
+    var has_head_dim: bool = false;
+
+    // 1. Parse metadata KV pairs
+    var ki: u64 = 0;
+    while ki < n_kv {
+        var klen: u64 = 0;
+        let kptr: *const u8 = gr_read_str(&r, &klen);
+        let vtype: u32 = gr_u32(&r);
+
+        if gguf_key_eq(kptr, klen, "general.alignment") {
+            alignment = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_eq(kptr, klen, "general.architecture") && vtype == GGUF_TYPE_STRING {
+            var sl: u64 = 0;
+            let sp: *const u8 = gr_read_str(&r, &sl);
+            if sl == 5 && mem_eq(sp, "qwen3", 5) {
+                mw.cfg.arch = ArchKind.Qwen3; mw.cfg.has_qk_norm = true; mw.cfg.rope_neox = true;
+            } else if sl == 5 && mem_eq(sp, "qwen2", 5) {
+                mw.cfg.arch = ArchKind.Qwen2; mw.cfg.has_qk_norm = false; mw.cfg.rope_neox = true;
+            } else if sl == 5 && mem_eq(sp, "llama", 5) {
+                mw.cfg.arch = ArchKind.Llama; mw.cfg.has_qk_norm = false; mw.cfg.rope_neox = false;
+            }
+        } else if gguf_key_ends_with(kptr, klen, ".block_count") {
+            mw.cfg.n_layers = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".embedding_length") {
+            mw.cfg.dim = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".attention.head_count") {
+            mw.cfg.n_heads = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".attention.head_count_kv") {
+            mw.cfg.n_kv_heads = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".attention.key_length") {
+            mw.cfg.head_dim = gr_read_uint_any(&r, vtype);
+            has_head_dim = true;
+        } else if gguf_key_ends_with(kptr, klen, ".feed_forward_length") {
+            mw.cfg.ffn_dim = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".rope.freq_base") {
+            mw.cfg.rope_theta = gr_read_float_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".attention.layer_norm_rms_epsilon") {
+            mw.cfg.rms_eps = gr_read_float_any(&r, vtype);
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.bos_token_id") {
+            mw.cfg.bos_token_id = cast(gr_read_uint_any(&r, vtype), u32);
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.eos_token_id") {
+            mw.cfg.eos_token_id = cast(gr_read_uint_any(&r, vtype), u32);
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.tokens") && vtype == GGUF_TYPE_ARRAY {
+            let ety: u32 = gr_u32(&r);
+            let cnt: u64 = gr_u64(&r);
+            vocab_out.has_tokens = (ety == GGUF_TYPE_STRING);
+            vocab_out.tokens_pos = r.pos;
+            vocab_out.n_tokens = cnt;
+            mw.cfg.vocab_size = cnt;
+            var j: u64 = 0;
+            while j < cnt { gr_skip_val(&r, ety); j += 1; }
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.merges") && vtype == GGUF_TYPE_ARRAY {
+            let ety: u32 = gr_u32(&r);
+            let cnt: u64 = gr_u64(&r);
+            vocab_out.has_merges = (ety == GGUF_TYPE_STRING);
+            vocab_out.merges_pos = r.pos;
+            vocab_out.n_merges = cnt;
+            var j: u64 = 0;
+            while j < cnt { gr_skip_val(&r, ety); j += 1; }
+        } else {
+            gr_skip_val(&r, vtype);
+        }
+        ki += 1;
+    }
+
+    if !has_head_dim && mw.cfg.n_heads > 0 {
+        mw.cfg.head_dim = mw.cfg.dim / mw.cfg.n_heads;
+    }
+    mw.cfg.q_dim = mw.cfg.n_heads * mw.cfg.head_dim;
+    mw.cfg.kv_dim = mw.cfg.n_kv_heads * mw.cfg.head_dim;
+
+    // 2. Parse tensor table
+    let entries: *GgufTensorEntry = cast(alloc_aligned64(n_tensors * sizeof(GgufTensorEntry)), *GgufTensorEntry);
+    var ti: u64 = 0;
+    while ti < n_tensors {
+        var nlen: u64 = 0;
+        let nptr: *const u8 = gr_read_str(&r, &nlen);
+        let ndims: u32 = gr_u32(&r);
+        var d0: u64 = 1;
+        var d1: u64 = 1;
+        var d: u32 = 0;
+        while d < ndims {
+            let dv: u64 = gr_u64(&r);
+            if d == 0 { d0 = dv; } else if d == 1 { d1 = dv; }
+            d += 1;
+        }
+        let gty: u32 = gr_u32(&r);
+        let toff: u64 = gr_u64(&r);
+        entries[ti] = GgufTensorEntry {
+            name_ptr: nptr, name_len: nlen, n_dims: ndims,
+            dim0: d0, dim1: d1, ggml_type: gty, offset: toff,
+        };
+        ti += 1;
+    }
+
+    // Align tensor data start to `alignment` (default 32 bytes)
+    let rem: u64 = r.pos % alignment;
+    let data_start: u64 = select(rem == 0, r.pos, r.pos + (alignment - rem));
+    let data_base: *const u8 = ptr_add(mw.mf.data, data_start);
+
+    // 3. Bind global & per-layer tensors
+    let cfg: *const ModelConfig = &mw.cfg;
+    mw.embed_tokens = gguf_bind_mat(entries, n_tensors, data_base, "token_embd.weight", cfg.vocab_size, cfg.dim);
+    mw.final_norm = gguf_bind_norm(entries, n_tensors, data_base, "output_norm.weight", cfg.dim);
+
+    var lm_ok: bool = false;
+    let lm_te: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, "output.weight", &lm_ok);
+    if lm_ok {
+        mw.lm_head = WeightMat {
+            kind: ggml_to_weight_kind(lm_te.ggml_type),
+            data: ptr_add(data_base, lm_te.offset),
+            rows: cfg.vocab_size, cols: cfg.dim,
+        };
+    } else {
+        mw.lm_head = mw.embed_tokens;
+    }
+
+    mw.layers = cast(alloc_aligned64(cfg.n_layers * sizeof(LayerWeights)), *LayerWeights);
+    mem_zero(cast(mw.layers, *u8), cfg.n_layers * sizeof(LayerWeights));
+
+    var l: u64 = 0;
+    while l < cfg.n_layers {
+        var n_in: ByteBuf = gguf_layer_name(l, "attn_norm.weight");
+        var n_po: ByteBuf = gguf_layer_name(l, "ffn_norm.weight");
+        var n_wq: ByteBuf = gguf_layer_name(l, "attn_q.weight");
+        var n_wk: ByteBuf = gguf_layer_name(l, "attn_k.weight");
+        var n_wv: ByteBuf = gguf_layer_name(l, "attn_v.weight");
+        var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
+        var n_wg: ByteBuf = gguf_layer_name(l, "ffn_gate.weight");
+        var n_wu: ByteBuf = gguf_layer_name(l, "ffn_up.weight");
+        var n_wd: ByteBuf = gguf_layer_name(l, "ffn_down.weight");
+
+        mw.layers[l].input_norm = gguf_bind_norm(entries, n_tensors, data_base, n_in.data, cfg.dim);
+        mw.layers[l].post_norm  = gguf_bind_norm(entries, n_tensors, data_base, n_po.data, cfg.dim);
+        mw.layers[l].wq         = gguf_bind_mat(entries, n_tensors, data_base, n_wq.data, cfg.q_dim, cfg.dim);
+        mw.layers[l].wk         = gguf_bind_mat(entries, n_tensors, data_base, n_wk.data, cfg.kv_dim, cfg.dim);
+        mw.layers[l].wv         = gguf_bind_mat(entries, n_tensors, data_base, n_wv.data, cfg.kv_dim, cfg.dim);
+        mw.layers[l].wo         = gguf_bind_mat(entries, n_tensors, data_base, n_wo.data, cfg.dim, cfg.q_dim);
+        mw.layers[l].w_gate     = gguf_bind_mat(entries, n_tensors, data_base, n_wg.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_up       = gguf_bind_mat(entries, n_tensors, data_base, n_wu.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_down     = gguf_bind_mat(entries, n_tensors, data_base, n_wd.data, cfg.dim, cfg.ffn_dim);
+
+        if cfg.has_qk_norm {
+            var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
+            var n_kn: ByteBuf = gguf_layer_name(l, "attn_k_norm.weight");
+            var qok: bool = false;
+            let qte: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, n_qn.data, &qok);
+            if qok {
+                mw.layers[l].q_norm = NormVec { kind: ggml_to_weight_kind(qte.ggml_type), data: ptr_add(data_base, qte.offset), len: cfg.head_dim };
+                mw.layers[l].k_norm = gguf_bind_norm(entries, n_tensors, data_base, n_kn.data, cfg.head_dim);
+            } else {
+                mw.cfg.has_qk_norm = false;
+            }
+            bytebuf_destroy(&n_qn);
+            bytebuf_destroy(&n_kn);
+        }
+
+        bytebuf_destroy(&n_in); bytebuf_destroy(&n_po);
+        bytebuf_destroy(&n_wq); bytebuf_destroy(&n_wk); bytebuf_destroy(&n_wv); bytebuf_destroy(&n_wo);
+        bytebuf_destroy(&n_wg); bytebuf_destroy(&n_wu); bytebuf_destroy(&n_wd);
+        l += 1;
+    }
+
+    free_aligned64(cast(entries, *u8));
+    return mw;
+}

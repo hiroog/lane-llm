@@ -1,8 +1,8 @@
-# lane-llm (v0.7)
+# lane-llm (v0.8)
 
-**100% Pure-Lane High-Performance Local LLM Inference Engine** — zero Python runtime, zero C++, zero external ML dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](../lane) compiler in **2 seconds**.
+**100% Pure-Lane High-Performance Local LLM Inference Engine** — zero Python runtime, zero C++, zero external ML dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](../lane) compiler in **3.6 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, now with **Native Multi-Token Prediction (MTP) Speculative Decoding** breaking through the DDR5 memory-bandwidth wall (**22.8–25.8 tok/s** on 35B models, equivalent to **72 GB/s** DDR5)!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, with **both Native MTP (`blk.40`) AND DFlash2 Block-Diffusion Speculative Decoding**, breaking through the DDR5 memory-bandwidth wall (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5)!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -20,26 +20,28 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 | **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **82.2 tok/s** | **15.4 tok/s** | 40.6 GB/s |
 | **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **46.3 ms** | **71.9 tok/s** | **13.4 tok/s** | **42.1 GB/s** |
 
-### Native MTP Speculative Decoding (`--mtp`, 12T, Adaptive `K=4`)
+### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)
 
-| Model | Workload | Baseline Decode | **MTP Decode** | **Speedup** | Tokens / Step | Draft Hit Rate | Eff. DDR5 BW |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** (`UD-Q4_K_M`) | Python Code (256 tok) | 13.0 tok/s | **22.8 tok/s** (43.8 ms/tok) | **1.75×** | **3.59** | **81.1%** | **71.9 GB/s** |
-| **Qwen4-35B-A3B** (`mtp-Q8_0` sidecar) | Mixed Prose + Code | 13.0 tok/s | **18.9 tok/s** (53.0 ms/tok) | **1.45×** | **2.94** | **65.4%** | **59.6 GB/s** |
-| **Qwen3.6-35B-A3B** (`UD-Q4_K_M`) | Python Code (160 tok) | 15.4 tok/s | **25.8 tok/s** (38.7 ms/tok) | **1.68×** | **3.88** | **81.5%** | **67.6 GB/s** |
+| Model | Method | Workload | Baseline | **Speculative Decode** | **Speedup** | Tokens / Step | Draft Hit | Eff. DDR5 BW |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | **MTP (`--mtp`, built-in `Q5_K`)** | Python Code (256 tok) | 13.0 tok/s | **23.4 tok/s** (42.7 ms/tok) | **1.80×** | **3.81** | **81.5%** | **73.8 GB/s** |
+| **Qwen4-35B-A3B** | **MTP (`--mtp`, built-in `Q5_K`)** | Math Reasoning (224 tok) | 13.0 tok/s | **22.7 tok/s** (44.1 ms/tok) | **1.75×** | **3.48** | **80.1%** | **71.6 GB/s** |
+| **Qwen4-35B-A3B** | **MTP (`--mtp`, built-in `Q5_K`)** | Japanese Prose (137 tok) | 13.0 tok/s | **14.4 tok/s** (69.6 ms/tok) | **1.11×** | **1.92** | 38.7% | 45.4 GB/s |
+| **Qwen4-35B-A3B** | **DFlash2 (`--dflash`, 5L `Q8_0`, `B=8`)** | Math Reasoning (224 tok) | 13.0 tok/s | **19.9 tok/s** (50.3 ms/tok) | **1.53×** | **3.54** | 54.2% | 62.7 GB/s |
+| **Qwen4-35B-A3B** | **DFlash2 (`--dflash`, 5L `Q8_0`, `B=8`)** | Python Code (256 tok) | 13.0 tok/s | **18.8 tok/s** (53.1 ms/tok) | **1.45×** | **3.15** | 50.1% | 59.3 GB/s |
+| **Qwen3.6-35B-A3B** | **MTP (`--mtp`, built-in `Q8_0`)** | Python Code (160 tok) | 15.4 tok/s | **25.8 tok/s** (38.7 ms/tok) | **1.68×** | **3.88** | **81.5%** | **67.6 GB/s** |
 
 ## Architecture & Highlights
 
 1. **Zero-Copy Multi-Shard GGUF v2/v3 & Safetensors Loader**:
-   - Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` directly off `mmap` with automatic multi-shard discovery (`-00001-of-0000N.gguf` → maps all shards into a unified tensor table in ~46 ms).
-   - Built-in GPT-2 Byte-Level BPE tokenizer loaded directly from GGUF metadata with lossless Japanese/English UTF-8 console I/O.
+   - Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` directly off `mmap` with automatic multi-shard discovery (`-00001-of-0000N.gguf` → ~46 ms startup).
 2. **Zen 5 AVX-512 / BF16 Turbo Kernels**:
-   - **Turbo Prefill & Verify (`vdpbf16ps`)**: On-the-fly super-block dequantization (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`) into L1-resident BF16 paired with 16/8/5/4/3/2-token `dot_bf16` super-kernels + exact F32 AVX-512 `mat_batch_f16_rows` for F16 Hyper-Connections.
-   - **2-Row/4-Row Decode GEMV**: Saturates DDR5 memory bandwidth (`40–42 GB/s`) with `vgatherdps` `IQ4_NL`/`IQ4_XS` lookup and zero-wakeup lock-free spin barriers.
-3. **Native MTP Speculative Decoding (`v0.7`)**:
-   - Auto-loads built-in `blk.40` MTP head from Qwen4 (`Q5_K`) & Qwen3.6 (`Q8_0`) GGUFs, or optional external MTP sidecar via `--mtp <mtp.gguf>`.
-   - **Exact Hybrid State Checkpointing & Rollback**: Per-token parallel snapshots of Gated DeltaNet `ssm_h_state`, `ssm_conv_state`, PLE `ple_conv_state`, and token history for 100% lossless greedy & Leviathan rejection sampling (including multi-turn `--chat`).
-   - **2× Faster Draft Head + Adaptive Confidence Early-Stop**: On-the-fly `Q4_1_LANE` draft `lm_head` (~80 ms init) cuts draft latency in half while keeping exact target `lm_head` verification; logit-margin early-stop avoids wasted drafts on high-entropy prose.
+   - **Turbo Prefill & Verify (`vdpbf16ps`)**: On-the-fly super-block dequantization into L1-resident BF16 paired with 16/8/5/4/3/2-token `dot_bf16` super-kernels + exact F32 AVX-512 `mat_batch_f16_rows` for F16 Hyper-Connections.
+   - **Fine-Grained Row-Parallel MoE Verify (`bt <= 8`)**: Splits every active expert across all threads (32-row chunks for Gate/Up + disjoint columns for Down), eliminating load imbalance on small speculative verify batches!
+3. **Dual Speculative Decoding Backends (`v0.7`–`v0.8`)**:
+   - **Native MTP (`--mtp [sidecar.gguf]`)**: Auto-loads built-in `blk.40` (Qwen4 `Q5_K` / Qwen3.6 `Q8_0`) or external sidecar GGUF, with on-the-fly 2×-faster `Q4_1_LANE` draft `lm_head` + logit-margin confidence early-stop.
+   - **DFlash2 Block-Diffusion (`--dflash <dflash.gguf>`)**: 5-layer dense drafter (`dflash-Qwen4-35B-A3B-Q8_0.gguf`) with target-layer feature tapping (`[20,24,28,32,36]`), <1 ms KV injection, pre/post local dynamic depthwise convolutions, rank-256 predecessor/successor candidate selector lattice walk, and `p_min` early-stop (`--dflash-pmin`).
+   - **Exact Hybrid State Rollback**: Parallel 12-thread snapshots of Gated DeltaNet `ssm_h_state`, `ssm_conv_state`, PLE `ple_conv_state`, and token history for 100% lossless greedy & Leviathan rejection sampling (including multi-turn `--chat`).
 
 ## Quick Start (Windows)
 
@@ -47,12 +49,9 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 # Build with standalone zero-Python lanec (Zen 5 AVX-512 + BF16)
 .\bin\lanec.exe build src\main.lane --std-dir ..\lane\std --march znver5 -o bin\lane-llm.exe
 
-# Interactive multi-turn UTF-8 chat on Qwen4-35B-A3B with built-in MTP!
+# Qwen4-35B-A3B + Built-in MTP (fastest on CPU — up to 23.4 tok/s!)
 .\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 12 --chat
 
-# Or use the external Q8_0 MTP sidecar file!
-.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp C:\Users\agent6rou\agproject\mtp-Qwen4-35B-A3B-Q8_0.gguf --threads 12 --chat
-
-# Run Qwen3.6-35B-A3B with built-in MTP (up to 25.8 tok/s on CPU!)
-.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --mtp --threads 12 --chat
+# Qwen4-35B-A3B + DFlash2 Block-Diffusion Drafter (53 ms startup, 1-pass 8-tok draft!)
+.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --dflash C:\Users\agent6rou\agproject\dflash-Qwen4-35B-A3B-Q8_0.gguf --threads 12 --chat
 ```

@@ -17,6 +17,7 @@ import "quant.lane";
 import "kernels.lane";
 import "transformer.lane";
 import "sampler.lane";
+import "dflash.lane";
 
 extern "C" fn fflush(stream: *u8) -> i32;
 extern "C" fn atoi(s: *const u8) -> i32;
@@ -231,11 +232,12 @@ fn weight_kind_name(k: WeightKind) -> *const u8 {
 
 fn run_turn(
     mw: *const ModelWeights, tok: *const Tokenizer, s: *RunState,
+    df: *const DFlashModel, ds: *DFlashState,
     pool: *ThreadPool, nt: u64, sc: *SamplerConfig,
     system_prompt: *const u8,
     user_text: *const u8, enable_think: bool, max_tokens: u64,
     pos_io: *u64, is_first: bool,
-    use_mtp: bool, mtp_draft_k: u64,
+    use_mtp: bool, mtp_draft_k: u64, df_pmin: f32,
 ) -> void {
     let c: *const ModelConfig = &mw.cfg;
     var prompt_ids: [u32; 2048];
@@ -247,11 +249,16 @@ fn run_turn(
         *pos_io = 0;
     }
 
-    let mtp_on: bool = (use_mtp && mw.mtp.enabled && s.mtp_enabled && mtp_draft_k >= 1);
+    let df_on: bool  = (df != null && df.enabled && s.mtp_enabled);
+    let mtp_on: bool = (!df_on && use_mtp && mw.mtp.enabled && s.mtp_enabled && mtp_draft_k >= 1);
 
-    // 1. Batch Prefill (+ MTP KV cache warm-up if enabled!)
+    // 1. Batch Prefill (+ DFlash KV injection OR MTP KV warm-up!)
     let t_pf0: f64 = time_now_ms();
-    if mtp_on {
+    if df_on {
+        let pos0: u64 = *pos_io;
+        transformer_forward_prefill_dflash(mw, s, pool, nt, &prompt_ids[0], n_prompt, pos0, &df.target_layers[0], df.n_taps, ds.tap_buf, true);
+        dflash_inject_kv(df, ds, pool, nt, ds.tap_buf, n_prompt, pos0);
+    } else if mtp_on {
         let pos0: u64 = *pos_io;
         transformer_forward_prefill_mtp(mw, s, pool, nt, &prompt_ids[0], n_prompt, pos0, s.mtp_h_prefill, true);
         if pos0 > 0 {
@@ -267,7 +274,7 @@ fn run_turn(
     let pf_ms: f64 = time_now_ms() - t_pf0;
     *pos_io += n_prompt;
 
-    // 2. Autoregressive OR MTP Speculative Decode!
+    // 2. Autoregressive OR DFlash2 Block-Diffusion OR MTP Speculative Decode!
     var recent: [u32; 64];
     var n_recent: u64 = 0;
     var next_tok: u32 = sample_token(s.logits, c.vocab_size, sc, &recent[0], n_recent);
@@ -277,7 +284,103 @@ fn run_turn(
     var mtp_accepted_tot: u64 = 0;
     let t_dec0: f64 = time_now_ms();
 
-    if mtp_on {
+    if df_on {
+        var df_draft_ms: f64 = 0.0;
+        var df_ver_ms: f64 = 0.0;
+        var df_inj_ms: f64 = 0.0;
+        while gen_cnt < max_tokens && *pos_io < c.max_seq {
+            if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
+                var eos_arr: [u32; 1];
+                eos_arr[0] = next_tok;
+                transformer_forward_prefill_dflash(mw, s, pool, nt, &eos_arr[0], 1, *pos_io, &df.target_layers[0], df.n_taps, ds.verify_taps, false);
+                dflash_inject_kv(df, ds, pool, nt, ds.verify_taps, 1, *pos_io);
+                *pos_io += 1;
+                break;
+            }
+            var plen: u64 = 0;
+            let piece: *const u8 = tok_decode(tok, next_tok, &plen);
+            stdout_write(piece, plen);
+            recent[n_recent & 63] = next_tok;
+            if n_recent < 64 { n_recent += 1; }
+            gen_cnt += 1;
+            if gen_cnt >= max_tokens || *pos_io + 2 >= c.max_seq { break; }
+
+            let max_d_blk: u64 = select(df.block_size > 1, df.block_size - 1, 1);
+            let k_lim: u64 = min(min(max_d_blk, MTP_MAX_DRAFT), min(max_tokens - gen_cnt, c.max_seq - *pos_io - 1));
+            var draft_toks: [u32; 16];
+            var draft_probs: [f32; 16];
+            draft_toks[0] = next_tok;
+
+            // Phase A: ONE single 5-layer DFlash2 block forward drafts up to 7 tokens in parallel!
+            let td0: f64 = time_now_ms();
+            let n_draft: u64 = dflash_draft_block(
+                mw, df, ds, pool, nt, sc,
+                next_tok, *pos_io, k_lim, df_pmin,
+                ptr_add(&draft_toks[0], 1), &draft_probs[0],
+            );
+            df_draft_ms += time_now_ms() - td0;
+            mtp_drafted_tot += n_draft;
+            mtp_steps += 1;
+
+            // Phase B: Verify ALL B = 1 + n_draft tokens in ONE batched trunk forward (+ tap features!)
+            let tv0: f64 = time_now_ms();
+            let B: u64 = 1 + n_draft;
+            transformer_forward_verify_dflash(mw, s, pool, nt, &draft_toks[0], B, *pos_io, &df.target_layers[0], df.n_taps, ds.verify_taps);
+            df_ver_ms += time_now_ms() - tv0;
+
+            // Phase C: Exact Accept / Reject + Bonus Token!
+            var n_kept: u64 = 1;
+            var rejected: bool = false;
+            var hit_eos: bool = false;
+            var final_next: u32 = 0;
+            var j: u64 = 0;
+            while j < n_draft {
+                let lg_j: *f32 = ptr_add(s.mtp_verify_logits, j * c.vocab_size);
+                var corr: u32 = 0;
+                let ok: bool = sample_spec_verify(lg_j, c.vocab_size, sc, &recent[0], min(n_recent, 64), draft_toks[j + 1], draft_probs[j], &corr);
+                if ok {
+                    n_kept += 1;
+                    mtp_accepted_tot += 1;
+                    let acc_t: u32 = draft_toks[j + 1];
+                    if acc_t == c.eos_token_id || acc_t == c.eos_token_id2 {
+                        hit_eos = true;
+                        break;
+                    }
+                    var alen: u64 = 0;
+                    let ap: *const u8 = tok_decode(tok, acc_t, &alen);
+                    stdout_write(ap, alen);
+                    recent[n_recent & 63] = acc_t;
+                    if n_recent < 64 { n_recent += 1; }
+                    gen_cnt += 1;
+                    if gen_cnt >= max_tokens { break; }
+                } else {
+                    rejected = true;
+                    final_next = corr;
+                    break;
+                }
+                j += 1;
+            }
+            if !rejected && !hit_eos && gen_cnt < max_tokens {
+                let lg_last: *f32 = ptr_add(s.mtp_verify_logits, n_draft * c.vocab_size);
+                final_next = sample_token(lg_last, c.vocab_size, sc, &recent[0], min(n_recent, 64));
+            }
+
+            // Phase D: Exact Hybrid SSM/PLE Rollback + Inject n_kept target features into DFlash KV cache!
+            let ti0: f64 = time_now_ms();
+            if n_kept < B {
+                run_state_restore_snapshot(s, pool, nt, n_kept - 1);
+            }
+            dflash_inject_kv(df, ds, pool, nt, ds.verify_taps, n_kept, *pos_io);
+            df_inj_ms += time_now_ms() - ti0;
+            *pos_io += n_kept;
+            if hit_eos { break; }
+            next_tok = final_next;
+        }
+        if mtp_steps > 0 {
+            printf("\n[DFlash2 step: draft %.1f ms | verify %.1f ms | inject %.1f ms]",
+                df_draft_ms / cast(mtp_steps, f64), df_ver_ms / cast(mtp_steps, f64), df_inj_ms / cast(mtp_steps, f64));
+        }
+    } else if mtp_on {
         while gen_cnt < max_tokens && *pos_io < c.max_seq {
             if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
                 var eos_arr: [u32; 1];
@@ -419,11 +522,16 @@ fn run_turn(
     let ms_tok: f64 = dec_ms / cast(dec_steps, f64);
     let bw_gbs: f64 = (calc_active_weight_bytes_gb(mw) * cast(dec_steps, f64)) / (dec_ms * 1e-3);
 
-    if mtp_on && mtp_steps > 0 {
+    if (df_on || mtp_on) && mtp_steps > 0 {
         let avg_tok: f64 = cast(dec_steps, f64) / cast(mtp_steps, f64);
         let hit_pct: f64 = select(mtp_drafted_tot > 0, 100.0 * cast(mtp_accepted_tot, f64) / cast(mtp_drafted_tot, f64), 0.0);
-        printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok) | MTP(K=%llu): %.2f tok/step (%.1f%% draft hit, %llu/%llu)]\n",
-            n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, mtp_draft_k, avg_tok, hit_pct, mtp_accepted_tot, mtp_drafted_tot);
+        if df_on {
+            printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok) | DFlash2(B=%llu): %.2f tok/step (%.1f%% draft hit, %llu/%llu)]\n",
+                n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, df.block_size, avg_tok, hit_pct, mtp_accepted_tot, mtp_drafted_tot);
+        } else {
+            printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok) | MTP(K=%llu): %.2f tok/step (%.1f%% draft hit, %llu/%llu)]\n",
+                n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, mtp_draft_k, avg_tok, hit_pct, mtp_accepted_tot, mtp_drafted_tot);
+        }
     } else {
         printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok, %.1f GB/s)]\n",
             n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, bw_gbs);
@@ -432,10 +540,10 @@ fn run_turn(
 }
 
 fn print_usage() -> void {
-    printf("lane-llm v0.7 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
+    printf("lane-llm v0.8 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
     printf("Usage:\n");
     printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16]\n");
-    printf("           [--mtp [mtp.gguf]] [--mtp-draft K]\n");
+    printf("           [--mtp [mtp.gguf]] [--mtp-draft K] [--dflash <dflash.gguf>]\n");
     printf("           [--chat | --bench | --prompt-file <utf8.txt> | \"<prompt>\"]\n");
     printf("           [--max-tokens N] [--ctx N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
 }
@@ -462,6 +570,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var req_threads: u64 = 0;
     var use_mtp: bool = false;
     var mtp_path: *const u8 = null;
+    var dflash_path: *const u8 = null;
+    var df_pmin: f32 = 0.55;
     var mtp_draft_k: u64 = 4;
     var prompt_explicit: bool = false;
     var sc: SamplerConfig = sampler_default();
@@ -472,6 +582,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
         if cstr_eq(a, "-h") || cstr_eq(a, "--help") { print_usage(); return 0; }
         else if cstr_eq(a, "--model") && i + 1 < argc { i += 1; model_dir = argv[i]; }
         else if cstr_eq(a, "--gguf") && i + 1 < argc { i += 1; gguf_path = argv[i]; }
+        else if cstr_eq(a, "--dflash") && i + 1 < argc { i += 1; dflash_path = argv[i]; }
+        else if cstr_eq(a, "--dflash-pmin") && i + 1 < argc { i += 1; df_pmin = cast(atof(argv[i]), f32); }
         else if cstr_eq(a, "--mtp") {
             use_mtp = true;
             if i + 1 < argc && cstr_ends_with(argv[i + 1], ".gguf") {
@@ -579,28 +691,36 @@ fn main(argc: i32, argv: **u8) -> i32 {
         model_quantize_weights(&mw, WeightKind.Q4_1_LANE, &pool);
         quant_ms = time_now_ms() - tq0;
     }
+    var df: DFlashModel;
+    mem_zero(cast(&df, *u8), sizeof(DFlashModel));
+    if dflash_path != null {
+        df = dflash_load_model(dflash_path, &mw.cfg);
+    }
     if use_mtp {
         mtp_prepare_q4_lm_head(&mw, &pool);
     }
-    var state: RunState = run_state_create(&mw.cfg, nt, use_mtp);
+    var state: RunState = run_state_create(&mw.cfg, nt, use_mtp || df.enabled);
+    var df_state: DFlashState = dflash_state_create(&df, &mw.cfg);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
     let disp_wk: WeightKind = select(mw.layers[0].is_moe, mw.layers[0].moe_gate_exps.kind, select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind));
     if mw.cfg.n_experts > 0 {
-        printf("lane-llm v0.7 | %s %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu HC=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active",
+        printf("lane-llm v0.8 | %s %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu HC=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active",
             select(mw.cfg.arch == ArchKind.Qwen4Exp, "Qwen4-MoE", "MoE"),
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.hc_mult, mw.cfg.n_experts, mw.cfg.n_experts_used, mw.cfg.expert_ffn_dim, mw.cfg.vocab_size,
             nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
         );
-        if use_mtp {
+        if df.enabled {
+            printf(" | DFlash2(L=%llu,B=%llu,K=%llu)\n", df.n_layers, df.block_size, df.selector_top_k);
+        } else if use_mtp {
             printf(" | MTP=%s(K=%llu)\n", weight_kind_name(mw.mtp.eh_proj.kind), mtp_draft_k);
         } else {
             printf("\n");
         }
     } else {
-        printf("lane-llm v0.7 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
+        printf("lane-llm v0.8 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
@@ -701,7 +821,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             }
             printf("AI> ");
             fflush(null);
-            run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0, use_mtp, mtp_draft_k);
+            run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0, use_mtp, mtp_draft_k, df_pmin);
             turn += 1;
         }
     } else {
@@ -711,11 +831,13 @@ fn main(argc: i32, argv: **u8) -> i32 {
         printf("\n---\n");
         fflush(null);
         var pos: u64 = 0;
-        run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true, use_mtp, mtp_draft_k);
+        run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true, use_mtp, mtp_draft_k, df_pmin);
     }
 
     if prompt_buf != null { free_bytes(prompt_buf); }
     thread_pool_destroy(&pool);
+    dflash_state_free(&df_state);
+    dflash_model_free(&df);
     run_state_free(&state);
     tok_free(&tok);
     model_weights_free(&mw);

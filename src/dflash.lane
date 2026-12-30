@@ -1,0 +1,1003 @@
+// src/dflash.lane — 100% Pure-Lane DFlash2 Block-Diffusion Speculative Drafter (for Qwen4-35B-A3B!)
+// Implements:
+//   - Zero-copy GGUF loader for dflash-Qwen4-35B-A3B-Q8_0.gguf (5 dense layers + local dynamic conv + rank-256 selector)
+//   - Fast target-feature KV injection (fc + enc.output_norm -> 5-layer K/V cache in <1 ms)
+//   - 8-token parallel block diffusion forward (bt=8 vdpbf16ps + DFlash2 pre/post local dynamic conv)
+//   - Exact CPU-side DFlash2 candidate selector lattice walk (top-16 candidates x rank-256 predecessor/successor)
+import "std/mem.lane";
+import "std/thread.lane";
+import "mmap.lane";
+import "config.lane";
+import "quant.lane";
+import "kernels.lane";
+import "gguf.lane";
+import "transformer.lane";
+import "sampler.lane";
+
+const DFLASH_MAX_LAYERS: u64 = 8;
+const DFLASH_MAX_TAPS: u64   = 8;
+const DFLASH_MAX_BLOCK: u64  = 16;
+
+struct DFlashLayer {
+    attn_norm: NormVec,
+    wq: WeightMat,
+    wk: WeightMat,
+    wv: WeightMat,
+    wo: WeightMat,
+    q_norm: NormVec,
+    k_norm: NormVec,
+    has_qk_norm: bool,
+    attn_conv_base: NormVec,      // [dim * kernel * 2] F32
+    attn_conv_proj: WeightMat,    // [2 * kernel * n_groups, dim]
+    has_attn_conv: bool,
+    ffn_norm: NormVec,
+    w_gate: WeightMat,
+    w_up: WeightMat,
+    w_down: WeightMat,
+    ffn_conv_base: NormVec,       // [dim * kernel * 2] F32
+    ffn_conv_proj: WeightMat,     // [2 * kernel * n_groups, dim]
+    has_ffn_conv: bool,
+}
+
+struct DFlashModel {
+    enabled: bool,
+    mf: MappedFile,
+    n_layers: u64,
+    dim: u64,
+    ffn_dim: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    rope_dim: u64,
+    rope_theta: f32,
+    rms_eps: f32,
+    block_size: u64,
+    conv_kernel: u64,
+    conv_group_size: u64,
+    conv_n_groups: u64,
+    conv_proj_dim: u64,
+    selector_rank: u64,
+    selector_top_k: u64,
+    logit_scale: f32,
+    mask_token_id: u32,
+    causal_attn: bool,
+    n_taps: u64,
+    target_layers: [u64; 8],
+    n_embd_enc: u64,
+
+    fc: WeightMat,                // [dim, n_embd_enc]
+    enc_out_norm: NormVec,        // [dim]
+    output_norm: NormVec,         // [dim]
+    has_selector: bool,
+    sel_hidden: WeightMat,        // [selector_rank, dim]
+    sel_prev: WeightMat,          // [vocab_size, selector_rank]
+    sel_next: WeightMat,          // [vocab_size, selector_rank]
+    layers: [DFlashLayer; 8],
+}
+
+struct DFlashState {
+    max_seq: u64,
+    k_cache: *f32,     // [n_layers * max_seq * kv_dim]
+    v_cache: *f32,     // [n_layers * max_seq * kv_dim]
+    cos_tab: *f32,     // [max_seq * (rope_dim / 2)]
+    sin_tab: *f32,     // [max_seq * (rope_dim / 2)]
+    // Injection buffers (up to PREFILL_TILE tokens at once)
+    tap_buf: *f32,     // [max_seq * n_embd_enc] (prefill taps)
+    verify_taps: *f32, // [DFLASH_MAX_BLOCK * n_embd_enc]
+    inj_bf16: *bf16,   // [PREFILL_TILE * n_embd_enc]
+    inj_sum: *f32,     // [PREFILL_TILE * (n_embd_enc / 32)]
+    inj_g: *f32,       // [PREFILL_TILE * dim]
+    inj_g_bf16: *bf16, // [PREFILL_TILE * dim]
+    inj_g_sum: *f32,   // [PREFILL_TILE * (dim / 32)]
+    // Block diffusion forward buffers (bt = block_size <= 16)
+    x: *f32,           // [DFLASH_MAX_BLOCK * dim]
+    xb: *f32,          // [DFLASH_MAX_BLOCK * dim]
+    xb_bf16: *bf16,    // [DFLASH_MAX_BLOCK * max(dim, ffn_dim)]
+    xb_sum: *f32,      // [DFLASH_MAX_BLOCK * max(dim, ffn_dim) / 32]
+    xb2: *f32,         // [DFLASH_MAX_BLOCK * dim]
+    conv_dyn: *f32,    // [DFLASH_MAX_BLOCK * conv_proj_dim]
+    conv_tmp: *f32,    // [DFLASH_MAX_BLOCK * dim]
+    q: *f32,           // [DFLASH_MAX_BLOCK * q_dim]
+    k_cur: *f32,       // [PREFILL_TILE * kv_dim]
+    v_cur: *f32,       // [PREFILL_TILE * kv_dim]
+    attn_out: *f32,    // [DFLASH_MAX_BLOCK * q_dim]
+    scores: *f32,      // [DFLASH_MAX_BLOCK * n_heads * max_seq]
+    hb_gate: *f32,     // [DFLASH_MAX_BLOCK * ffn_dim]
+    hb_up: *f32,       // [DFLASH_MAX_BLOCK * ffn_dim]
+    hb_bf16: *bf16,    // [DFLASH_MAX_BLOCK * ffn_dim]
+    hb_sum: *f32,      // [DFLASH_MAX_BLOCK * (ffn_dim / 32)]
+    embd_out: *f32,    // [DFLASH_MAX_BLOCK * dim]
+    logits: *f32,      // [DFLASH_MAX_BLOCK * vocab_size]
+    sel_gate: *f32,    // [DFLASH_MAX_BLOCK * selector_rank]
+    sel_pred: *f32,    // [selector_rank] 64B-aligned
+    sel_succ: *f32,    // [selector_rank] 64B-aligned
+    cand_ids: *u32,    // [DFLASH_MAX_BLOCK * 32]
+    cand_vals: *f32,   // [DFLASH_MAX_BLOCK * 32]
+}
+
+fn dflash_load_model(path: *const u8, tgt_cfg: *const ModelConfig) -> DFlashModel {
+    var df: DFlashModel;
+    mem_zero(cast(&df, *u8), sizeof(DFlashModel));
+    df.mf = map_file_readonly(path);
+    if df.mf.size < 24 || !mem_eq(df.mf.data, "GGUF", 4) {
+        printf("lane-llm error: '%s' is not a valid DFlash GGUF file\n", path);
+        exit(1);
+    }
+    var r: GgufReader = GgufReader { data: df.mf.data, size: df.mf.size, pos: 4 };
+    let _ver: u32 = gr_u32(&r);
+    let n_t: u64 = gr_u64(&r);
+    let n_kv: u64 = gr_u64(&r);
+    var g_align: u64 = 32;
+    df.rms_eps = 1e-6;
+    df.rope_theta = 10000000.0;
+    df.block_size = 8;
+    df.logit_scale = 1.0;
+
+    var ki: u64 = 0;
+    while ki < n_kv {
+        var kl: u64 = 0;
+        let kp: *const u8 = gr_read_str(&r, &kl);
+        let vt: u32 = gr_u32(&r);
+        if gguf_key_eq(kp, kl, "general.alignment") { g_align = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".block_count") { df.n_layers = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".embedding_length") { df.dim = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".feed_forward_length") { df.ffn_dim = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".attention.head_count") { df.n_heads = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".attention.head_count_kv") { df.n_kv_heads = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".attention.key_length") { df.head_dim = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".rope.dimension_count") { df.rope_dim = gr_read_uint_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".rope.freq_base") { df.rope_theta = gr_read_float_any(&r, vt); }
+        else if gguf_key_ends_with(kp, kl, ".attention.layer_norm_rms_epsilon") { df.rms_eps = gr_read_float_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.block_size") { df.block_size = gr_read_uint_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.conv_kernel_size") { df.conv_kernel = gr_read_uint_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.conv_group_size") { df.conv_group_size = gr_read_uint_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.selector_rank") { df.selector_rank = gr_read_uint_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.selector_top_k") { df.selector_top_k = gr_read_uint_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.logit_scale") { df.logit_scale = gr_read_float_any(&r, vt); }
+        else if gguf_key_eq(kp, kl, "dflash.attention.causal") {
+            if vt == GGUF_TYPE_BOOL { df.causal_attn = (gr_u8(&r) != 0); }
+            else { df.causal_attn = (gr_read_uint_any(&r, vt) != 0); }
+        }
+        else if gguf_key_eq(kp, kl, "dflash.target_layers") && vt == GGUF_TYPE_ARRAY {
+            df.n_taps = gr_read_u64_array(&r, &df.target_layers[0], DFLASH_MAX_TAPS);
+        }
+        else if gguf_key_eq(kp, kl, "tokenizer.ggml.mask_token_id") {
+            df.mask_token_id = cast(gr_read_uint_any(&r, vt), u32);
+        }
+        else { gr_skip_val(&r, vt); }
+        ki += 1;
+    }
+
+    if df.head_dim == 0 && df.n_heads > 0 { df.head_dim = df.dim / df.n_heads; }
+    if df.rope_dim == 0 { df.rope_dim = df.head_dim; }
+    df.q_dim = df.n_heads * df.head_dim;
+    df.kv_dim = df.n_kv_heads * df.head_dim;
+    df.n_embd_enc = df.n_taps * df.dim;
+    if df.conv_group_size > 0 && df.conv_kernel > 0 {
+        df.conv_n_groups = df.dim / df.conv_group_size;
+        df.conv_proj_dim = 2 * df.conv_kernel * df.conv_n_groups;
+    }
+
+    var entries: *GgufTensorEntry = cast(alloc_aligned64((n_t + 4) * sizeof(GgufTensorEntry)), *GgufTensorEntry);
+    var ti: u64 = 0;
+    while ti < n_t {
+        var nl: u64 = 0;
+        let np: *const u8 = gr_read_str(&r, &nl);
+        let nd: u32 = gr_u32(&r);
+        var d0: u64 = 1; var d1: u64 = 1;
+        var d: u32 = 0;
+        while d < nd {
+            let dv: u64 = gr_u64(&r);
+            if d == 0 { d0 = dv; } else if d == 1 { d1 = dv; }
+            d += 1;
+        }
+        let gt: u32 = gr_u32(&r);
+        let off: u64 = gr_u64(&r);
+        entries[ti] = GgufTensorEntry {
+            name_ptr: np, name_len: nl, n_dims: nd, dim0: d0, dim1: d1, ggml_type: gt, offset: off, data_ptr: null,
+        };
+        ti += 1;
+    }
+    let rem: u64 = r.pos % g_align;
+    let ds: u64 = select(rem == 0, r.pos, r.pos + (g_align - rem));
+    let db: *const u8 = ptr_add(df.mf.data, ds);
+    ti = 0;
+    while ti < n_t { entries[ti].data_ptr = ptr_add(db, entries[ti].offset); ti += 1; }
+
+    df.fc           = gguf_bind_mat(entries, n_t, "fc.weight", df.dim, df.n_embd_enc);
+    df.enc_out_norm = gguf_bind_norm(entries, n_t, "enc.output_norm.weight", df.dim);
+    df.output_norm  = gguf_bind_norm(entries, n_t, "output_norm.weight", df.dim);
+
+    var sel_ok: bool = false;
+    let sel_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, "selector_hidden.weight", &sel_ok);
+    if sel_ok {
+        df.has_selector = true;
+        df.sel_hidden = WeightMat { kind: ggml_to_weight_kind(sel_te.ggml_type), data: sel_te.data_ptr, rows: df.selector_rank, cols: df.dim };
+        df.sel_prev   = gguf_bind_mat(entries, n_t, "selector_predecessor.weight", tgt_cfg.vocab_size, df.selector_rank);
+        df.sel_next   = gguf_bind_mat(entries, n_t, "selector_successor.weight",   tgt_cfg.vocab_size, df.selector_rank);
+    }
+
+    var l: u64 = 0;
+    while l < df.n_layers && l < DFLASH_MAX_LAYERS {
+        let dl: *DFlashLayer = &df.layers[l];
+        var n_an: ByteBuf = gguf_layer_name(l, "attn_norm.weight");
+        var n_wq: ByteBuf = gguf_layer_name(l, "attn_q.weight");
+        var n_wk: ByteBuf = gguf_layer_name(l, "attn_k.weight");
+        var n_wv: ByteBuf = gguf_layer_name(l, "attn_v.weight");
+        var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
+        var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
+        var n_kn: ByteBuf = gguf_layer_name(l, "attn_k_norm.weight");
+        var n_fn: ByteBuf = gguf_layer_name(l, "ffn_norm.weight");
+        var n_fg: ByteBuf = gguf_layer_name(l, "ffn_gate.weight");
+        var n_fu: ByteBuf = gguf_layer_name(l, "ffn_up.weight");
+        var n_fd: ByteBuf = gguf_layer_name(l, "ffn_down.weight");
+        var n_acb: ByteBuf = gguf_layer_name(l, "attn_conv_base");
+        var n_acp: ByteBuf = gguf_layer_name(l, "attn_conv_proj.weight");
+        var n_fcb: ByteBuf = gguf_layer_name(l, "ffn_conv_base");
+        var n_fcp: ByteBuf = gguf_layer_name(l, "ffn_conv_proj.weight");
+
+        dl.attn_norm = gguf_bind_norm(entries, n_t, n_an.data, df.dim);
+        dl.wq        = gguf_bind_mat(entries, n_t, n_wq.data, df.q_dim, df.dim);
+        dl.wk        = gguf_bind_mat(entries, n_t, n_wk.data, df.kv_dim, df.dim);
+        dl.wv        = gguf_bind_mat(entries, n_t, n_wv.data, df.kv_dim, df.dim);
+        dl.wo        = gguf_bind_mat(entries, n_t, n_wo.data, df.dim, df.q_dim);
+
+        var qok: bool = false;
+        let qte: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_qn.data, &qok);
+        if qok {
+            dl.has_qk_norm = true;
+            dl.q_norm = NormVec { kind: ggml_to_weight_kind(qte.ggml_type), data: qte.data_ptr, len: df.head_dim };
+            dl.k_norm = gguf_bind_norm(entries, n_t, n_kn.data, df.head_dim);
+        }
+
+        dl.ffn_norm = gguf_bind_norm(entries, n_t, n_fn.data, df.dim);
+        dl.w_gate   = gguf_bind_mat(entries, n_t, n_fg.data, df.ffn_dim, df.dim);
+        dl.w_up     = gguf_bind_mat(entries, n_t, n_fu.data, df.ffn_dim, df.dim);
+        dl.w_down   = gguf_bind_mat(entries, n_t, n_fd.data, df.dim, df.ffn_dim);
+
+        var ac_ok: bool = false;
+        let acp_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_acp.data, &ac_ok);
+        if ac_ok {
+            dl.has_attn_conv  = true;
+            dl.attn_conv_proj = WeightMat { kind: ggml_to_weight_kind(acp_te.ggml_type), data: acp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim };
+            dl.attn_conv_base = gguf_bind_norm(entries, n_t, n_acb.data, df.dim * df.conv_kernel * 2);
+        }
+        var fc_ok: bool = false;
+        let fcp_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_fcp.data, &fc_ok);
+        if fc_ok {
+            dl.has_ffn_conv  = true;
+            dl.ffn_conv_proj = WeightMat { kind: ggml_to_weight_kind(fcp_te.ggml_type), data: fcp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim };
+            dl.ffn_conv_base = gguf_bind_norm(entries, n_t, n_fcb.data, df.dim * df.conv_kernel * 2);
+        }
+
+        bytebuf_destroy(&n_an); bytebuf_destroy(&n_wq); bytebuf_destroy(&n_wk); bytebuf_destroy(&n_wv); bytebuf_destroy(&n_wo);
+        bytebuf_destroy(&n_qn); bytebuf_destroy(&n_kn); bytebuf_destroy(&n_fn); bytebuf_destroy(&n_fg); bytebuf_destroy(&n_fu);
+        bytebuf_destroy(&n_fd); bytebuf_destroy(&n_acb); bytebuf_destroy(&n_acp); bytebuf_destroy(&n_fcb); bytebuf_destroy(&n_fcp);
+        l += 1;
+    }
+
+    free_aligned64(cast(entries, *u8));
+    df.enabled = true;
+    return df;
+}
+
+fn dflash_model_free(df: *DFlashModel) -> void {
+    if df.enabled {
+        unmap_file(&df.mf);
+        df.enabled = false;
+    }
+}
+
+fn dflash_state_create(df: *const DFlashModel, tgt_cfg: *const ModelConfig) -> DFlashState {
+    var ds: DFlashState;
+    mem_zero(cast(&ds, *u8), sizeof(DFlashState));
+    if !df.enabled { return ds; }
+    let max_seq: u64 = tgt_cfg.max_seq;
+    let half: u64 = df.rope_dim >> 1;
+    let max_d: u64 = max(max(df.dim, df.q_dim), df.ffn_dim);
+    ds.max_seq     = max_seq;
+    ds.k_cache     = cast(alloc_aligned64(df.n_layers * max_seq * df.kv_dim * 4), *f32);
+    ds.v_cache     = cast(alloc_aligned64(df.n_layers * max_seq * df.kv_dim * 4), *f32);
+    ds.cos_tab     = cast(alloc_aligned64(max_seq * half * 4), *f32);
+    ds.sin_tab     = cast(alloc_aligned64(max_seq * half * 4), *f32);
+    ds.tap_buf     = cast(alloc_aligned64(max_seq * df.n_embd_enc * 4), *f32);
+    ds.verify_taps = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.n_embd_enc * 4), *f32);
+    ds.inj_bf16    = cast(alloc_aligned64(PREFILL_TILE * df.n_embd_enc * 2), *bf16);
+    ds.inj_sum     = cast(alloc_aligned64(PREFILL_TILE * max(df.n_embd_enc >> 5, 4) * 4), *f32);
+    ds.inj_g       = cast(alloc_aligned64(PREFILL_TILE * df.dim * 4), *f32);
+    ds.inj_g_bf16  = cast(alloc_aligned64(PREFILL_TILE * df.dim * 2), *bf16);
+    ds.inj_g_sum   = cast(alloc_aligned64(PREFILL_TILE * max(df.dim >> 5, 4) * 4), *f32);
+    ds.x           = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.dim * 4), *f32);
+    ds.xb          = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.dim * 4), *f32);
+    ds.xb_bf16     = cast(alloc_aligned64(DFLASH_MAX_BLOCK * max_d * 2), *bf16);
+    ds.xb_sum      = cast(alloc_aligned64(DFLASH_MAX_BLOCK * max(max_d >> 5, 4) * 4), *f32);
+    ds.xb2         = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.dim * 4), *f32);
+    ds.conv_dyn    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * max(df.conv_proj_dim, 64) * 4), *f32);
+    ds.conv_tmp    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.dim * 4), *f32);
+    ds.q           = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.q_dim * 4), *f32);
+    ds.k_cur       = cast(alloc_aligned64(PREFILL_TILE * df.kv_dim * 4), *f32);
+    ds.v_cur       = cast(alloc_aligned64(PREFILL_TILE * df.kv_dim * 4), *f32);
+    ds.attn_out    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.q_dim * 4), *f32);
+    ds.scores      = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.n_heads * max_seq * 4), *f32);
+    ds.hb_gate     = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.ffn_dim * 4), *f32);
+    ds.hb_up       = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.ffn_dim * 4), *f32);
+    ds.hb_bf16     = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.ffn_dim * 2), *bf16);
+    ds.hb_sum      = cast(alloc_aligned64(DFLASH_MAX_BLOCK * max(df.ffn_dim >> 5, 4) * 4), *f32);
+    ds.embd_out    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * df.dim * 4), *f32);
+    ds.logits      = cast(alloc_aligned64(DFLASH_MAX_BLOCK * tgt_cfg.vocab_size * 4), *f32);
+    ds.sel_gate    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * max(df.selector_rank, 64) * 4), *f32);
+    ds.sel_pred    = cast(alloc_aligned64(max(df.selector_rank, 64) * 4), *f32);
+    ds.sel_succ    = cast(alloc_aligned64(max(df.selector_rank, 64) * 4), *f32);
+    ds.cand_ids    = cast(alloc_aligned64(DFLASH_MAX_BLOCK * 32 * 4), *u32);
+    ds.cand_vals   = cast(alloc_aligned64(DFLASH_MAX_BLOCK * 32 * 4), *f32);
+
+    // Precompute DFlash RoPE cos/sin table
+    let inv_freq: *f32 = cast(alloc_aligned64(half * 4), *f32);
+    var i: u64 = 0;
+    while i < half {
+        let ex: f32 = cast(i * 2, f32) / cast(df.rope_dim, f32);
+        inv_freq[i] = 1.0 / powf(df.rope_theta, ex);
+        i += 1;
+    }
+    var p: u64 = 0;
+    while p < max_seq {
+        let pf: f32 = cast(p, f32);
+        i = 0;
+        while i < half {
+            let ang: f32 = pf * inv_freq[i];
+            ds.cos_tab[p * half + i] = cosf(ang);
+            ds.sin_tab[p * half + i] = sinf(ang);
+            i += 1;
+        }
+        p += 1;
+    }
+    free_aligned64(cast(inv_freq, *u8));
+    return ds;
+}
+
+fn dflash_state_free(ds: *DFlashState) -> void {
+    if ds.k_cache != null { free_aligned64(cast(ds.k_cache, *u8)); }
+    if ds.v_cache != null { free_aligned64(cast(ds.v_cache, *u8)); }
+    if ds.cos_tab != null { free_aligned64(cast(ds.cos_tab, *u8)); }
+    if ds.sin_tab != null { free_aligned64(cast(ds.sin_tab, *u8)); }
+    if ds.tap_buf != null { free_aligned64(cast(ds.tap_buf, *u8)); }
+    if ds.verify_taps != null { free_aligned64(cast(ds.verify_taps, *u8)); }
+    if ds.inj_bf16 != null { free_aligned64(cast(ds.inj_bf16, *u8)); }
+    if ds.inj_sum != null { free_aligned64(cast(ds.inj_sum, *u8)); }
+    if ds.inj_g != null { free_aligned64(cast(ds.inj_g, *u8)); }
+    if ds.inj_g_bf16 != null { free_aligned64(cast(ds.inj_g_bf16, *u8)); }
+    if ds.inj_g_sum != null { free_aligned64(cast(ds.inj_g_sum, *u8)); }
+    if ds.x != null { free_aligned64(cast(ds.x, *u8)); }
+    if ds.xb != null { free_aligned64(cast(ds.xb, *u8)); }
+    if ds.xb_bf16 != null { free_aligned64(cast(ds.xb_bf16, *u8)); }
+    if ds.xb_sum != null { free_aligned64(cast(ds.xb_sum, *u8)); }
+    if ds.xb2 != null { free_aligned64(cast(ds.xb2, *u8)); }
+    if ds.conv_dyn != null { free_aligned64(cast(ds.conv_dyn, *u8)); }
+    if ds.conv_tmp != null { free_aligned64(cast(ds.conv_tmp, *u8)); }
+    if ds.q != null { free_aligned64(cast(ds.q, *u8)); }
+    if ds.k_cur != null { free_aligned64(cast(ds.k_cur, *u8)); }
+    if ds.v_cur != null { free_aligned64(cast(ds.v_cur, *u8)); }
+    if ds.attn_out != null { free_aligned64(cast(ds.attn_out, *u8)); }
+    if ds.scores != null { free_aligned64(cast(ds.scores, *u8)); }
+    if ds.hb_gate != null { free_aligned64(cast(ds.hb_gate, *u8)); }
+    if ds.hb_up != null { free_aligned64(cast(ds.hb_up, *u8)); }
+    if ds.hb_bf16 != null { free_aligned64(cast(ds.hb_bf16, *u8)); }
+    if ds.hb_sum != null { free_aligned64(cast(ds.hb_sum, *u8)); }
+    if ds.embd_out != null { free_aligned64(cast(ds.embd_out, *u8)); }
+    if ds.logits != null { free_aligned64(cast(ds.logits, *u8)); }
+    if ds.sel_gate != null { free_aligned64(cast(ds.sel_gate, *u8)); }
+    if ds.sel_pred != null { free_aligned64(cast(ds.sel_pred, *u8)); }
+    if ds.sel_succ != null { free_aligned64(cast(ds.sel_succ, *u8)); }
+    if ds.cand_ids != null { free_aligned64(cast(ds.cand_ids, *u8)); }
+    if ds.cand_vals != null { free_aligned64(cast(ds.cand_vals, *u8)); }
+}
+
+// ==================== Phase 1: Target Feature KV Injection (<1 ms!) ====================
+
+struct DFlashInjectCtx {
+    df: *const DFlashModel,
+    ds: *DFlashState,
+    bar: *SpinBarrier,
+    nt: u64,
+    feats: *const f32, // [bt, n_embd_enc]
+    bt: u64,
+    pos0: u64,
+}
+
+@hot
+@fastmath
+fn dflash_inject_worker(raw: *u8, wid: u64) -> void {
+    let ctx: *alias DFlashInjectCtx = cast(raw, *alias DFlashInjectCtx);
+    let df: *const DFlashModel = ctx.df;
+    let ds: *DFlashState = ctx.ds;
+    let bar: *alias SpinBarrier = ctx.bar;
+    let nt: u64 = ctx.nt;
+    let bt: u64 = ctx.bt;
+    let pos0: u64 = ctx.pos0;
+    let enc_d: u64 = df.n_embd_enc;
+    let enc_g: u64 = enc_d >> 5;
+    let dim_g: u64 = df.dim >> 5;
+    let half: u64 = df.rope_dim >> 1;
+    var my_ep: u64 = 0;
+
+    // 1. Prepare BF16/x_sum of target features [bt, 10240]
+    let fc_bf16: bool = (bt >= 2 || df.fc.kind == WeightKind.BF16);
+    let fc_sum: bool  = kind_needs_x_sum(df.fc.kind);
+    var b: u64 = wid;
+    while b < bt {
+        let src: *const f32 = ptr_add(ctx.feats, b * enc_d);
+        if fc_bf16 { f32_to_bf16_vec(src, ptr_add(ds.inj_bf16, b * enc_d), enc_d); }
+        if fc_sum  { prepare_x_sums(src, ptr_add(ds.inj_sum, b * enc_g), enc_d); }
+        b += nt;
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // 2. fc projection: [bt, 10240] -> [bt, 2048]
+    let dr0: u64 = (((df.dim >> 2) * wid) / nt) << 2;
+    let dr1: u64 = (((df.dim >> 2) * (wid + 1)) / nt) << 2;
+    if dr0 < dr1 {
+        mat_batch_dispatch(&df.fc, ctx.feats, ds.inj_bf16, ds.inj_sum, ds.inj_g, bt, df.dim, dr0, dr1);
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // 3. enc.output_norm -> prepare BF16/x_sum for per-layer wk/wv
+    let kv_bf16: bool = (bt >= 2 || df.layers[0].wk.kind == WeightKind.BF16);
+    let kv_sum: bool  = kind_needs_x_sum(df.layers[0].wk.kind);
+    b = wid;
+    while b < bt {
+        let gp: *f32 = ptr_add(ds.inj_g, b * df.dim);
+        rmsnorm_prepare(gp, &df.enc_out_norm, gp, ptr_add(ds.inj_g_bf16, b * df.dim), ptr_add(ds.inj_g_sum, b * dim_g), df.dim, df.rms_eps, kv_bf16, kv_sum);
+        b += nt;
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // 4. Project & store K/V into ALL 5 DFlash layers at positions [pos0 .. pos0 + bt)
+    let kv_tot: u64 = df.kv_dim * 2;
+    let r0: u64 = (((kv_tot >> 2) * wid) / nt) << 2;
+    let r1: u64 = (((kv_tot >> 2) * (wid + 1)) / nt) << 2;
+    let k_r0: u64 = r0;
+    let k_r1: u64 = min(r1, df.kv_dim);
+    let v_r0: u64 = max(r0, df.kv_dim);
+    let v_r1: u64 = min(r1, kv_tot);
+    let kvh_tot: u64 = bt * df.n_kv_heads;
+
+    var l: u64 = 0;
+    while l < df.n_layers {
+        let dl: *const DFlashLayer = &df.layers[l];
+        if k_r0 < k_r1 { mat_batch_dispatch(&dl.wk, ds.inj_g, ds.inj_g_bf16, ds.inj_g_sum, ds.k_cur, bt, df.kv_dim, k_r0, k_r1); }
+        if v_r0 < v_r1 { mat_batch_dispatch(&dl.wv, ds.inj_g, ds.inj_g_bf16, ds.inj_g_sum, ds.v_cur, bt, df.kv_dim, v_r0 - df.kv_dim, v_r1 - df.kv_dim); }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        var ki: u64 = wid;
+        while ki < kvh_tot {
+            let bi: u64 = ki / df.n_kv_heads;
+            let kh: u64 = ki - bi * df.n_kv_heads;
+            let p: u64 = pos0 + bi;
+            let off: u64 = kh * df.head_dim;
+            let k_src: *f32 = ptr_add(ds.k_cur, bi * df.kv_dim + off);
+            let v_src: *const f32 = ptr_add(ds.v_cur, bi * df.kv_dim + off);
+            apply_qknorm_and_rope(k_src, &dl.k_norm, dl.has_qk_norm, true, df.head_dim, df.rope_dim, df.rms_eps, ptr_add(ds.cos_tab, p * half), ptr_add(ds.sin_tab, p * half));
+            let dst_off: u64 = (l * ds.max_seq + p) * df.kv_dim + off;
+            mem_copy(cast(ptr_add(ds.k_cache, dst_off), *u8), cast(k_src, *const u8), df.head_dim * 4);
+            mem_copy(cast(ptr_add(ds.v_cache, dst_off), *u8), cast(v_src, *const u8), df.head_dim * 4);
+            ki += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        l += 1;
+    }
+}
+
+fn dflash_inject_kv(
+    df: *const DFlashModel, ds: *DFlashState,
+    pool: *ThreadPool, nt: u64,
+    feats: *const f32, n_tok: u64, pos0: u64,
+) -> void {
+    var done: u64 = 0;
+    while done < n_tok {
+        let rem: u64 = n_tok - done;
+        let bt: u64 = select(rem >= PREFILL_TILE, PREFILL_TILE, rem);
+        var bar: SpinBarrier;
+        bar.arrived = 0; bar.epoch = 0;
+        var ctx: DFlashInjectCtx = DFlashInjectCtx {
+            df: df, ds: ds, bar: &bar, nt: nt,
+            feats: ptr_add(feats, done * df.n_embd_enc), bt: bt, pos0: pos0 + done,
+        };
+        thread_pool_run(pool, dflash_inject_worker, cast(&ctx, *alias u8));
+        done += bt;
+    }
+}
+
+// ==================== Phase 2: 8-Token Parallel Block Diffusion Forward ====================
+
+// DFlash2 Local Dynamic Depthwise Conv (kernel=2, group_size=16, side=0 pre / side=1 post)
+@hot
+@fastmath
+fn dflash2_apply_conv_parallel(
+    df: *const DFlashModel,
+    src: *const f32,      // [bt, dim]
+    dyn: *const f32,      // [bt, 2 * kernel * n_groups]
+    base: *const NormVec, // [dim * kernel * 2] F32
+    dst: *f32,            // [bt, dim]
+    bt: u64, side: u64, wid: u64, nt: u64,
+) -> void {
+    let dim: u64 = df.dim;
+    let kern: u64 = df.conv_kernel; // 2
+    let gs: u64 = df.conv_group_size; // 16
+    let ng: u64 = df.conv_n_groups; // 128
+    let b_ptr: *const f32 = cast(base.data, *const f32);
+    let b_off0: u64 = (side * kern + 0) * dim;
+    let b_off1: u64 = (side * kern + 1) * dim;
+    let d_off0: u64 = (side * kern + 0) * ng;
+    let d_off1: u64 = (side * kern + 1) * ng;
+    let tot: u64 = bt * ng;
+    var idx: u64 = wid;
+    while idx < tot {
+        let t: u64 = idx / ng;
+        let g: u64 = idx - t * ng;
+        let c0: u64 = g * gs; // 16-aligned!
+        let dp: *const f32 = ptr_add(dyn, t * df.conv_proj_dim);
+        let d0: f32x16 = splat(f32x16, dp[d_off0 + g]);
+        let w0: f32x16 = load_unaligned(f32x16, ptr_add(b_ptr, b_off0 + c0)) + d0;
+        let x0: f32x16 = load_aligned(f32x16, ptr_add(src, t * dim + c0));
+        var res: f32x16 = w0 * x0;
+        if t >= 1 && kern >= 2 {
+            let d1: f32x16 = splat(f32x16, dp[d_off1 + g]);
+            let w1: f32x16 = load_unaligned(f32x16, ptr_add(b_ptr, b_off1 + c0)) + d1;
+            let xm1: f32x16 = load_aligned(f32x16, ptr_add(src, (t - 1) * dim + c0));
+            res = fma(w1, xm1, res);
+        }
+        store_aligned(ptr_add(dst, t * dim + c0), res);
+        idx += nt;
+    }
+}
+
+@hot
+@fastmath
+fn dflash_attn_head(
+    df: *const DFlashModel, ds: *DFlashState,
+    layer: u64, b_idx: u64, pos0: u64, bt: u64, h: u64,
+) -> void {
+    let gqa_div: u64 = df.n_heads / df.n_kv_heads;
+    let kv_h: u64 = h / gqa_div;
+    let hd: u64 = df.head_dim;
+    let qh: *const f32 = ptr_add(ds.q, b_idx * df.q_dim + h * hd);
+    let sc: *f32 = ptr_add(ds.scores, (b_idx * df.n_heads + h) * ds.max_seq);
+    let layer_off: u64 = layer * ds.max_seq * df.kv_dim;
+    let inv_sqrt_d: f32 = 1.0 / sqrt(cast(hd, f32));
+    // Causal: attend 0 .. pos0 + b_idx; Non-causal: attend 0 .. pos0 + bt - 1
+    let max_t: u64 = select(df.causal_attn, pos0 + b_idx, pos0 + bt - 1);
+
+    var max_s: f32 = -1e30;
+    var t: u64 = 0;
+    while t <= max_t {
+        let kh: *const f32 = ptr_add(ds.k_cache, layer_off + t * df.kv_dim + kv_h * hd);
+        var acc: f32x16 = splat(f32x16, 0.0);
+        var d: u64 = 0;
+        while d < hd {
+            acc = fma(load_unaligned(f32x16, ptr_add(qh, d)), load_unaligned(f32x16, ptr_add(kh, d)), acc);
+            d += 16;
+        }
+        let score: f32 = hsum(acc) * inv_sqrt_d;
+        sc[t] = score;
+        if score > max_s { max_s = score; }
+        t += 1;
+    }
+    var sum_e: f32 = 0.0;
+    t = 0;
+    while t <= max_t {
+        let e: f32 = expf(sc[t] - max_s);
+        sc[t] = e;
+        sum_e += e;
+        t += 1;
+    }
+    let inv_sum: f32 = 1.0 / sum_e;
+    let dst: *f32 = ptr_add(ds.attn_out, b_idx * df.q_dim + h * hd);
+    var d: u64 = 0;
+    while d < hd { store_unaligned(ptr_add(dst, d), splat(f32x16, 0.0)); d += 16; }
+    t = 0;
+    while t <= max_t {
+        let wv: f32x16 = splat(f32x16, sc[t] * inv_sum);
+        let vh: *const f32 = ptr_add(ds.v_cache, layer_off + t * df.kv_dim + kv_h * hd);
+        d = 0;
+        while d < hd {
+            store_unaligned(ptr_add(dst, d), fma(wv, load_unaligned(f32x16, ptr_add(vh, d)), load_unaligned(f32x16, ptr_add(dst, d))));
+            d += 16;
+        }
+        t += 1;
+    }
+}
+
+struct DFlashBlockCtx {
+    mw: *const ModelWeights,
+    df: *const DFlashModel,
+    ds: *DFlashState,
+    bar: *SpinBarrier,
+    nt: u64,
+    blk_toks: *const u32,
+    bt: u64,
+    pos0: u64,
+}
+
+@hot
+@fastmath
+fn dflash_block_worker(raw: *u8, wid: u64) -> void {
+    let ctx: *alias DFlashBlockCtx = cast(raw, *alias DFlashBlockCtx);
+    let mw: *const ModelWeights = ctx.mw;
+    let df: *const DFlashModel = ctx.df;
+    let ds: *DFlashState = ctx.ds;
+    let bar: *alias SpinBarrier = ctx.bar;
+    let nt: u64 = ctx.nt;
+    let bt: u64 = ctx.bt;
+    let pos0: u64 = ctx.pos0;
+    let dim: u64 = df.dim;
+    let dim_g: u64 = dim >> 5;
+    let q_g: u64 = df.q_dim >> 5;
+    let ffn_g: u64 = df.ffn_dim >> 5;
+    let half: u64 = df.rope_dim >> 1;
+    var my_ep: u64 = 0;
+
+    // 1. Token embeddings from shared target embed_tokens: [anchor, MASK, MASK, ...]
+    var b: u64 = wid;
+    while b < bt {
+        dequant_row_to_f32(&mw.embed_tokens, cast(ctx.blk_toks[b], u64), ptr_add(ds.x, b * dim));
+        b += nt;
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // Precompute row slices
+    let dim_r0: u64 = (((dim >> 2) * wid) / nt) << 2;
+    let dim_r1: u64 = (((dim >> 2) * (wid + 1)) / nt) << 2;
+    let qkv_tot: u64 = df.q_dim + df.kv_dim * 2;
+    let qkv_r0: u64 = (((qkv_tot >> 2) * wid) / nt) << 2;
+    let qkv_r1: u64 = (((qkv_tot >> 2) * (wid + 1)) / nt) << 2;
+    let q_r0: u64 = qkv_r0;
+    let q_r1: u64 = min(qkv_r1, df.q_dim);
+    let k_r0: u64 = max(qkv_r0, df.q_dim);
+    let k_r1: u64 = min(qkv_r1, df.q_dim + df.kv_dim);
+    let v_r0: u64 = max(qkv_r0, df.q_dim + df.kv_dim);
+    let v_r1: u64 = min(qkv_r1, qkv_tot);
+    let cp_r0: u64 = (df.conv_proj_dim * wid) / nt;
+    let cp_r1: u64 = (df.conv_proj_dim * (wid + 1)) / nt;
+    let ffn_g0: u64 = (ffn_g * wid) / nt;
+    let ffn_g1: u64 = (ffn_g * (wid + 1)) / nt;
+    let ffn_r0: u64 = ffn_g0 << 5;
+    let ffn_r1: u64 = ffn_g1 << 5;
+    let head_tot: u64 = bt * df.n_heads;
+    let kvh_tot: u64 = bt * df.n_kv_heads;
+
+    // 2. 5 Dense DFlash2 Layers (with pre/post local dynamic convolutions!)
+    var l: u64 = 0;
+    while l < df.n_layers {
+        let dl: *const DFlashLayer = &df.layers[l];
+
+        // 2a. Pre-Attention RMSNorm
+        b = wid;
+        while b < bt {
+            rmsnorm_prepare(ptr_add(ds.x, b * dim), &dl.attn_norm, ptr_add(ds.xb, b * dim), ptr_add(ds.xb_bf16, b * dim), ptr_add(ds.xb_sum, b * dim_g), dim, df.rms_eps, true, false);
+            b += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2b. Optional Pre-Attention Local Dynamic Conv (side=0)
+        if dl.has_attn_conv {
+            if cp_r0 < cp_r1 { mat_batch_dispatch(&dl.attn_conv_proj, ds.xb, ds.xb_bf16, ds.xb_sum, ds.conv_dyn, bt, df.conv_proj_dim, cp_r0, cp_r1); }
+            spin_barrier_wait(bar, nt, &my_ep);
+            dflash2_apply_conv_parallel(df, ds.xb, ds.conv_dyn, &dl.attn_conv_base, ds.conv_tmp, bt, 0, wid, nt);
+            spin_barrier_wait(bar, nt, &my_ep);
+            b = wid;
+            while b < bt {
+                let p: *const f32 = ptr_add(ds.conv_tmp, b * dim);
+                mem_copy(cast(ptr_add(ds.xb, b * dim), *u8), cast(p, *const u8), dim * 4);
+                f32_to_bf16_vec(p, ptr_add(ds.xb_bf16, b * dim), dim);
+                b += nt;
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+        }
+
+        // 2c. Batched QKV projection (`bt == 8` vdpbf16ps!)
+        if q_r0 < q_r1 { mat_batch_dispatch(&dl.wq, ds.xb, ds.xb_bf16, ds.xb_sum, ds.q,     bt, df.q_dim,  q_r0, q_r1); }
+        if k_r0 < k_r1 { mat_batch_dispatch(&dl.wk, ds.xb, ds.xb_bf16, ds.xb_sum, ds.k_cur, bt, df.kv_dim, k_r0 - df.q_dim, k_r1 - df.q_dim); }
+        if v_r0 < v_r1 { mat_batch_dispatch(&dl.wv, ds.xb, ds.xb_bf16, ds.xb_sum, ds.v_cur, bt, df.kv_dim, v_r0 - (df.q_dim + df.kv_dim), v_r1 - (df.q_dim + df.kv_dim)); }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2d. QK-Norm + RoPE + Temporary KV Cache Store at [pos0 .. pos0 + bt)
+        var hi: u64 = wid;
+        while hi < head_tot {
+            let bi: u64 = hi / df.n_heads;
+            let h: u64 = hi - bi * df.n_heads;
+            let p: u64 = pos0 + bi;
+            apply_qknorm_and_rope(ptr_add(ds.q, bi * df.q_dim + h * df.head_dim), &dl.q_norm, dl.has_qk_norm, true, df.head_dim, df.rope_dim, df.rms_eps, ptr_add(ds.cos_tab, p * half), ptr_add(ds.sin_tab, p * half));
+            hi += nt;
+        }
+        var ki: u64 = wid;
+        while ki < kvh_tot {
+            let bi: u64 = ki / df.n_kv_heads;
+            let kh: u64 = ki - bi * df.n_kv_heads;
+            let p: u64 = pos0 + bi;
+            let off: u64 = kh * df.head_dim;
+            let k_src: *f32 = ptr_add(ds.k_cur, bi * df.kv_dim + off);
+            let v_src: *const f32 = ptr_add(ds.v_cur, bi * df.kv_dim + off);
+            apply_qknorm_and_rope(k_src, &dl.k_norm, dl.has_qk_norm, true, df.head_dim, df.rope_dim, df.rms_eps, ptr_add(ds.cos_tab, p * half), ptr_add(ds.sin_tab, p * half));
+            let dst_off: u64 = (l * ds.max_seq + p) * df.kv_dim + off;
+            mem_copy(cast(ptr_add(ds.k_cache, dst_off), *u8), cast(k_src, *const u8), df.head_dim * 4);
+            mem_copy(cast(ptr_add(ds.v_cache, dst_off), *u8), cast(v_src, *const u8), df.head_dim * 4);
+            ki += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2e. Cache-Aware Attention + prepare BF16 for o_proj
+        hi = wid;
+        while hi < head_tot {
+            let bi: u64 = hi / df.n_heads;
+            let h: u64 = hi - bi * df.n_heads;
+            dflash_attn_head(df, ds, l, bi, pos0, bt, h);
+            let off: u64 = bi * df.q_dim + h * df.head_dim;
+            f32_to_bf16_vec(ptr_add(ds.attn_out, off), ptr_add(ds.xb_bf16, off), df.head_dim);
+            hi += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2f. o_proj + Optional Post-Attention Conv (side=1) + Residual Add
+        if dim_r0 < dim_r1 { mat_batch_dispatch(&dl.wo, ds.attn_out, ds.xb_bf16, ds.xb_sum, ds.xb2, bt, dim, dim_r0, dim_r1); }
+        spin_barrier_wait(bar, nt, &my_ep);
+        if dl.has_attn_conv {
+            dflash2_apply_conv_parallel(df, ds.xb2, ds.conv_dyn, &dl.attn_conv_base, ds.conv_tmp, bt, 1, wid, nt);
+            spin_barrier_wait(bar, nt, &my_ep);
+            if dim_r0 < dim_r1 {
+                b = 0;
+                while b < bt {
+                    let dst_x: *f32 = ptr_add(ds.x, b * dim);
+                    let src_c: *const f32 = ptr_add(ds.conv_tmp, b * dim);
+                    var r: u64 = dim_r0;
+                    while r < dim_r1 { dst_x[r] = dst_x[r] + src_c[r]; r += 1; }
+                    b += 1;
+                }
+            }
+        } else if dim_r0 < dim_r1 {
+            b = 0;
+            while b < bt {
+                let dst_x: *f32 = ptr_add(ds.x, b * dim);
+                let src_c: *const f32 = ptr_add(ds.xb2, b * dim);
+                var r: u64 = dim_r0;
+                while r < dim_r1 { dst_x[r] = dst_x[r] + src_c[r]; r += 1; }
+                b += 1;
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2g. FFN RMSNorm + Optional Pre-FFN Local Conv (side=0)
+        b = wid;
+        while b < bt {
+            rmsnorm_prepare(ptr_add(ds.x, b * dim), &dl.ffn_norm, ptr_add(ds.xb, b * dim), ptr_add(ds.xb_bf16, b * dim), ptr_add(ds.xb_sum, b * dim_g), dim, df.rms_eps, true, false);
+            b += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        if dl.has_ffn_conv {
+            if cp_r0 < cp_r1 { mat_batch_dispatch(&dl.ffn_conv_proj, ds.xb, ds.xb_bf16, ds.xb_sum, ds.conv_dyn, bt, df.conv_proj_dim, cp_r0, cp_r1); }
+            spin_barrier_wait(bar, nt, &my_ep);
+            dflash2_apply_conv_parallel(df, ds.xb, ds.conv_dyn, &dl.ffn_conv_base, ds.conv_tmp, bt, 0, wid, nt);
+            spin_barrier_wait(bar, nt, &my_ep);
+            b = wid;
+            while b < bt {
+                let p: *const f32 = ptr_add(ds.conv_tmp, b * dim);
+                mem_copy(cast(ptr_add(ds.xb, b * dim), *u8), cast(p, *const u8), dim * 4);
+                f32_to_bf16_vec(p, ptr_add(ds.xb_bf16, b * dim), dim);
+                b += nt;
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+        }
+
+        // 2h. Dense SwiGLU FFN (`bt == 8` vdpbf16ps!)
+        if ffn_r0 < ffn_r1 {
+            mat_batch_dispatch(&dl.w_gate, ds.xb, ds.xb_bf16, ds.xb_sum, ds.hb_gate, bt, df.ffn_dim, ffn_r0, ffn_r1);
+            mat_batch_dispatch(&dl.w_up,   ds.xb, ds.xb_bf16, ds.xb_sum, ds.hb_up,   bt, df.ffn_dim, ffn_r0, ffn_r1);
+            b = 0;
+            while b < bt {
+                let gp: *f32 = ptr_add(ds.hb_gate, b * df.ffn_dim);
+                let up: *const f32 = ptr_add(ds.hb_up, b * df.ffn_dim);
+                var r: u64 = ffn_r0;
+                while r < ffn_r1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
+                f32_to_bf16_vec(ptr_add(gp, ffn_r0), ptr_add(ds.hb_bf16, b * df.ffn_dim + ffn_r0), ffn_r1 - ffn_r0);
+                b += 1;
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        if dim_r0 < dim_r1 { mat_batch_dispatch(&dl.w_down, ds.hb_gate, ds.hb_bf16, ds.hb_sum, ds.xb2, bt, dim, dim_r0, dim_r1); }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // 2i. Optional Post-FFN Conv (side=1) + Residual Add
+        if dl.has_ffn_conv {
+            dflash2_apply_conv_parallel(df, ds.xb2, ds.conv_dyn, &dl.ffn_conv_base, ds.conv_tmp, bt, 1, wid, nt);
+            spin_barrier_wait(bar, nt, &my_ep);
+            if dim_r0 < dim_r1 {
+                b = 0;
+                while b < bt {
+                    let dst_x: *f32 = ptr_add(ds.x, b * dim);
+                    let src_c: *const f32 = ptr_add(ds.conv_tmp, b * dim);
+                    var r: u64 = dim_r0;
+                    while r < dim_r1 { dst_x[r] = dst_x[r] + src_c[r]; r += 1; }
+                    b += 1;
+                }
+            }
+        } else if dim_r0 < dim_r1 {
+            b = 0;
+            while b < bt {
+                let dst_x: *f32 = ptr_add(ds.x, b * dim);
+                let src_c: *const f32 = ptr_add(ds.xb2, b * dim);
+                var r: u64 = dim_r0;
+                while r < dim_r1 { dst_x[r] = dst_x[r] + src_c[r]; r += 1; }
+                b += 1;
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        l += 1;
+    }
+
+    // 3. Final output_norm + ONE batched lm_head across ALL bt=8 positions (exact Q8_0 vdpbf16ps: BOTH faster AND exact!)
+    let lm_w: *const WeightMat = &mw.lm_head;
+    let lm_sum: bool = kind_needs_x_sum(lm_w.kind);
+    b = wid;
+    while b < bt {
+        rmsnorm_prepare(ptr_add(ds.x, b * dim), &df.output_norm, ptr_add(ds.embd_out, b * dim), ptr_add(ds.xb_bf16, b * dim), ptr_add(ds.xb_sum, b * dim_g), dim, df.rms_eps, true, lm_sum);
+        b += nt;
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // Compute selector_hidden @ embd_out -> ds.sel_gate [bt, selector_rank]
+    if df.has_selector {
+        let sr0: u64 = (df.selector_rank * wid) / nt;
+        let sr1: u64 = (df.selector_rank * (wid + 1)) / nt;
+        if sr0 < sr1 {
+            mat_batch_dispatch(&df.sel_hidden, ds.embd_out, ds.xb_bf16, ds.xb_sum, ds.sel_gate, bt, df.selector_rank, sr0, sr1);
+        }
+    }
+
+    // Compute lm_head across ALL bt=8 positions in ONE single weight read!
+    let V: u64 = mw.cfg.vocab_size;
+    let lm_r0: u64 = (((V >> 2) * wid) / nt) << 2;
+    let lm_r1: u64 = (((V >> 2) * (wid + 1)) / nt) << 2;
+    if lm_r0 < lm_r1 {
+        mat_batch_dispatch(lm_w, ds.embd_out, ds.xb_bf16, ds.xb_sum, ds.logits, bt, V, lm_r0, lm_r1);
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // 4. Parallel Top-K candidate selection for positions 1 .. bt - 1 (for DFlash2 selector!)
+    if df.has_selector {
+        let K: u64 = min(df.selector_top_k, 32);
+        let lscale: f32 = df.logit_scale;
+        var pos_i: u64 = 1 + wid;
+        while pos_i < bt {
+            let lg: *const f32 = ptr_add(ds.logits, pos_i * V);
+            let c_id: *u32 = ptr_add(ds.cand_ids, pos_i * 32);
+            let c_vl: *f32 = ptr_add(ds.cand_vals, pos_i * 32);
+            var k: u64 = 0;
+            while k < K { c_vl[k] = -1e30; c_id[k] = 0; k += 1; }
+            var min_v: f32 = -1e30;
+            var min_p: u64 = 0;
+            var vi: u64 = 0;
+            while vi < V {
+                let v: f32 = lg[vi] * lscale;
+                if v > min_v {
+                    c_vl[min_p] = v;
+                    c_id[min_p] = cast(vi, u32);
+                    min_v = c_vl[0]; min_p = 0;
+                    var j: u64 = 1;
+                    while j < K { if c_vl[j] < min_v { min_v = c_vl[j]; min_p = j; } j += 1; }
+                }
+                vi += 1;
+            }
+            pos_i += nt;
+        }
+    }
+}
+
+// Draft up to (block_size - 1) tokens in ONE parallel 5-layer pass + exact DFlash2 selector walk (+ p_min early-stop!)
+fn dflash_draft_block(
+    mw: *const ModelWeights, df: *const DFlashModel, ds: *DFlashState,
+    pool: *ThreadPool, nt: u64, sc: *SamplerConfig,
+    anchor_tok: u32, pos0: u64, max_draft: u64, p_min: f32,
+    draft_toks_out: *u32, draft_probs_out: *f32,
+) -> u64 {
+    let bt: u64 = min(df.block_size, DFLASH_MAX_BLOCK);
+    var blk_toks: [u32; 16];
+    blk_toks[0] = anchor_tok;
+    var i: u64 = 1;
+    while i < bt { blk_toks[i] = df.mask_token_id; i += 1; }
+
+    var bar: SpinBarrier;
+    bar.arrived = 0; bar.epoch = 0;
+    var ctx: DFlashBlockCtx = DFlashBlockCtx {
+        mw: mw, df: df, ds: ds, bar: &bar, nt: nt,
+        blk_toks: &blk_toks[0], bt: bt, pos0: pos0,
+    };
+    thread_pool_run(pool, dflash_block_worker, cast(&ctx, *alias u8));
+
+    let n_lim: u64 = min(max_draft, bt - 1);
+    let rank: u64 = df.selector_rank;
+    let K: u64 = min(df.selector_top_k, 32);
+    var cond_vec: [f32; 512];
+    var scores: [f32; 32];
+    var probs: [f32; 32];
+
+    var prev_tok: u32 = anchor_tok;
+    var n_out: u64 = 0;
+    i = 1;
+    while i <= n_lim {
+        var chosen: u32 = 0;
+        var chosen_p: f32 = 1.0;
+
+        if df.has_selector {
+            let c_id: *const u32 = ptr_add(ds.cand_ids, i * 32);
+            let c_vl: *const f32 = ptr_add(ds.cand_vals, i * 32);
+            let gp: *const f32   = ptr_add(ds.sel_gate, i * rank);
+
+            dequant_row_to_f32(&df.sel_prev, cast(prev_tok, u64), ds.sel_pred);
+            var d: u64 = 0;
+            while d < rank { cond_vec[d] = ds.sel_pred[d] * gp[d]; d += 1; }
+
+            var best_k: u64 = 0;
+            var best_s: f32 = -1e30;
+            var k: u64 = 0;
+            while k < K {
+                dequant_row_to_f32(&df.sel_next, cast(c_id[k], u64), ds.sel_succ);
+                var acc: f32x16 = splat(f32x16, 0.0);
+                d = 0;
+                while d < rank {
+                    acc = fma(load_aligned(f32x16, ptr_add(ds.sel_succ, d)), load_unaligned(f32x16, ptr_add(&cond_vec[0], d)), acc);
+                    d += 16;
+                }
+                let s_val: f32 = c_vl[k] + hsum(acc);
+                scores[k] = s_val;
+                if s_val > best_s { best_s = s_val; best_k = k; }
+                k += 1;
+            }
+
+            // Compute softmax over top-K selector scores (temp=1 for greedy p_min check, sc.temp for sampling)
+            let eff_t: f32 = select(sc.temp <= 1e-4, 1.0, sc.temp);
+            let inv_t: f32 = 1.0 / eff_t;
+            var sum_e: f32 = 0.0;
+            k = 0;
+            while k < K {
+                let e: f32 = expf((scores[k] - best_s) * inv_t);
+                probs[k] = e;
+                sum_e += e;
+                k += 1;
+            }
+            let p_top1: f32 = 1.0 / sum_e;
+            if n_out >= 1 && p_top1 < p_min {
+                break;
+            }
+
+            if sc.temp <= 1e-4 {
+                chosen = c_id[best_k];
+                chosen_p = 1.0;
+            } else {
+                let r: f32 = rand_f32(&sc.rng) * sum_e;
+                var acc_p: f32 = 0.0;
+                var sel_k: u64 = best_k;
+                k = 0;
+                while k < K {
+                    acc_p += probs[k];
+                    if r <= acc_p { sel_k = k; break; }
+                    k += 1;
+                }
+                chosen = c_id[sel_k];
+                chosen_p = probs[sel_k] / sum_e;
+            }
+        } else {
+            // Plain DFlash1 fallback (no selector)
+            chosen = sample_argmax(ptr_add(ds.logits, i * mw.cfg.vocab_size), mw.cfg.vocab_size);
+            chosen_p = 1.0;
+        }
+
+        draft_toks_out[n_out] = chosen;
+        draft_probs_out[n_out] = chosen_p;
+        prev_tok = chosen;
+        n_out += 1;
+        if chosen == mw.cfg.eos_token_id || chosen == mw.cfg.eos_token_id2 { break; }
+        i += 1;
+    }
+    return n_out;
+}

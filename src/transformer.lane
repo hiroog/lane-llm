@@ -122,7 +122,7 @@ fn apply_qknorm_and_rope(
     }
 }
 
-const MTP_MAX_DRAFT: u64 = 4; // up to K=4 drafts (verify batch B <= 5)
+const MTP_MAX_DRAFT: u64 = 7; // up to K=7 drafts (verify batch B <= 8 for both MTP and DFlash2!)
 const MTP_TILE: u64 = 16;     // max tokens per MTP batch call (16 * 4 HC = 64 <= PREFILL_TILE)
 
 // ==================== Dynamic RunState (Supports up to PREFILL_TILE = 64 tokens + Qwen3.5/4 + MTP!) ====================
@@ -191,6 +191,15 @@ struct RunState {
     moe_assign_w: *f32,   // [PREFILL_TILE * n_experts_used]
     moe_n_active: *u64,   // [1]
     moe_work_idx: *u64,   // [1] atomic work-stealing counter
+    // Fine-grained small-batch MoE buffers (bt = 2..8: MTP & DFlash verify! 100% load-balanced across all threads!)
+    moe_v_x: *f32,        // [8 * n_experts_used, dim]
+    moe_v_xbf: *bf16,     // [8 * n_experts_used, dim]
+    moe_v_xsm: *f32,      // [8 * n_experts_used, dim / 32]
+    moe_v_hb: *f32,       // [8 * n_experts_used, max_exp_ffn]
+    moe_v_up: *f32,       // [8 * n_experts_used, max_exp_ffn]
+    moe_v_hbf: *bf16,     // [8 * n_experts_used, max_exp_ffn]
+    moe_v_hsm: *f32,      // [8 * n_experts_used, max_exp_ffn / 32]
+    moe_v_out: *f32,      // [nt, 8, dim] thread-private down-proj scratch (max m <= 8)
     // Qwen4 Hyper-Connections + Fused SSM + N-gram PLE buffers
     hc_res: *f32,         // [PREFILL_TILE, hc_mult * dim]
     hc_xn: *f32,          // [PREFILL_TILE, hc_mult * dim]
@@ -232,7 +241,7 @@ struct RunState {
     snap_ssm_h: *f32,        // [MTP_MAX_DRAFT * ssm_h_bytes / 4]
     snap_ssm_conv: *f32,     // [MTP_MAX_DRAFT * ssm_conv_bytes / 4]
     snap_ple_conv: *f32,     // [MTP_MAX_DRAFT * ple_conv_bytes / 4]
-    snap_ple_toks: [u32; 16],// [MTP_MAX_DRAFT * 2]
+    snap_ple_toks: [u32; 32],// [MTP_MAX_DRAFT * 2]
 }
 
 fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool) -> RunState {
@@ -318,6 +327,15 @@ fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool) -> RunStat
         s.moe_assign_w   = cast(alloc_aligned64(PREFILL_TILE * max(c.n_experts_used, 1) * 4), *f32);
         s.moe_n_active   = cast(alloc_aligned64(64), *u64);
         s.moe_work_idx   = cast(alloc_aligned64(64), *u64);
+        let v_slots: u64 = 8 * max(c.n_experts_used, 1);
+        s.moe_v_x        = cast(alloc_aligned64(v_slots * c.dim * 4), *f32);
+        s.moe_v_xbf      = cast(alloc_aligned64(v_slots * c.dim * 2), *bf16);
+        s.moe_v_xsm      = cast(alloc_aligned64(v_slots * dim_g_a * 4), *f32);
+        s.moe_v_hb       = cast(alloc_aligned64(v_slots * max_ef * 4), *f32);
+        s.moe_v_up       = cast(alloc_aligned64(v_slots * max_ef * 4), *f32);
+        s.moe_v_hbf      = cast(alloc_aligned64(v_slots * max_ef * 2), *bf16);
+        s.moe_v_hsm      = cast(alloc_aligned64(v_slots * max_ef_g * 4), *f32);
+        s.moe_v_out      = cast(alloc_aligned64(mt * 8 * c.dim * 4), *f32);
     }
 
     if c.hc_mult > 1 {
@@ -476,6 +494,14 @@ fn run_state_free(s: *RunState) -> void {
     if s.moe_assign_w != null { free_aligned64(cast(s.moe_assign_w, *u8)); }
     if s.moe_n_active != null { free_aligned64(cast(s.moe_n_active, *u8)); }
     if s.moe_work_idx != null { free_aligned64(cast(s.moe_work_idx, *u8)); }
+    if s.moe_v_x != null { free_aligned64(cast(s.moe_v_x, *u8)); }
+    if s.moe_v_xbf != null { free_aligned64(cast(s.moe_v_xbf, *u8)); }
+    if s.moe_v_xsm != null { free_aligned64(cast(s.moe_v_xsm, *u8)); }
+    if s.moe_v_hb != null { free_aligned64(cast(s.moe_v_hb, *u8)); }
+    if s.moe_v_up != null { free_aligned64(cast(s.moe_v_up, *u8)); }
+    if s.moe_v_hbf != null { free_aligned64(cast(s.moe_v_hbf, *u8)); }
+    if s.moe_v_hsm != null { free_aligned64(cast(s.moe_v_hsm, *u8)); }
+    if s.moe_v_out != null { free_aligned64(cast(s.moe_v_out, *u8)); }
     if s.hc_res != null { free_aligned64(cast(s.hc_res, *u8)); }
     if s.hc_xn != null { free_aligned64(cast(s.hc_xn, *u8)); }
     if s.hc_xn_bf16 != null { free_aligned64(cast(s.hc_xn_bf16, *u8)); }
@@ -866,8 +892,11 @@ struct ForwardBatchCtx {
     is_mtp: bool,           // true = run MTP draft head (blk.40) using mtp_k/v_cache
     h_in: *const f32,       // [bt, mtp_h_dim] input hidden state when is_mtp == true
     save_h_dst: *f32,       // optional [bt, mtp_h_dim] output pre-head residual
-    all_logits_dst: *f32,   // optional [bt, vocab_size] logits for ALL bt tokens (MTP verify!)
+    all_logits_dst: *f32,   // optional [bt, vocab_size] logits for ALL bt tokens (MTP/DFlash verify!)
     snap_mode: bool,        // true = save per-token SSM/PLE snapshots [0..bt-2] for rollback
+    df_n_taps: u64,         // optional DFlash target feature tap count (0 = disabled)
+    df_tap_layers: *const u64,
+    df_tap_dst: *f32,       // [bt, df_n_taps * dim]
 }
 
 @hot
@@ -1030,6 +1059,38 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     var l: u64 = 0;
     while l < n_loop {
         let lw: *const LayerWeights = select(ctx.is_mtp, &mw.mtp.layer, &mw.layers[l]);
+
+        // 1.2 Optional DFlash target feature tap (layer input = hc_stream_mean(res_hc) before layer l!)
+        if ctx.df_n_taps > 0 {
+            var ti_df: u64 = 0;
+            while ti_df < ctx.df_n_taps {
+                if ctx.df_tap_layers[ti_df] == l {
+                    let enc_d: u64 = ctx.df_n_taps * c.dim;
+                    let inv_hc_t: f32 = 1.0 / cast(hc_m, f32);
+                    b = wid;
+                    while b < bt {
+                        let dst_t: *f32 = ptr_add(ctx.df_tap_dst, b * enc_d + ti_df * c.dim);
+                        if has_hc_global {
+                            let src_hc: *const f32 = ptr_add(s.hc_res, b * hc_dim);
+                            var di: u64 = 0;
+                            while di < c.dim {
+                                var acc: f32 = 0.0;
+                                var ci: u64 = 0;
+                                while ci < c.hc_mult { acc += src_hc[ci * c.dim + di]; ci += 1; }
+                                dst_t[di] = acc * inv_hc_t;
+                                di += 1;
+                            }
+                        } else {
+                            mem_copy(cast(dst_t, *u8), cast(ptr_add(s.x, b * c.dim), *const u8), c.dim * 4);
+                        }
+                        b += nt;
+                    }
+                    spin_barrier_wait(bar, nt, &my_ep);
+                    break;
+                }
+                ti_df += 1;
+            }
+        }
 
         // 1.5 Optional Qwen4 Per-Layer N-Gram Embedding (PLE) block (layer 1!)
         if lw.has_ple {
@@ -1683,10 +1744,100 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                 }
                 spin_barrier_wait(bar, nt, &my_ep);
 
-                // Step 3: Lock-Free Expert-Parallel Work-Stealing! ZERO barriers across ALL ~200 active experts!
+                // Step 3: Fine-Grained Row-Parallel MoE for small verify batches (bt <= 8: 100% load balance across all threads!),
+                //         OR Lock-Free Expert-Parallel Work-Stealing for large prefill tiles (bt > 8)!
                 let n_act: u64 = s.moe_n_active[0];
                 let dim_g_a: u64 = max(c.dim >> 5, 4);
                 let max_ef_g_a: u64 = max(max_ef >> 5, 4);
+
+                if bt <= 8 {
+                    let tot_slots: u64 = bt * k_top;
+                    // 3a. Parallel gather of token activations into contiguous expert-grouped slots [0..tot_slots)
+                    var sl_i: u64 = wid;
+                    while sl_i < tot_slots {
+                        let b_src: u64 = cast(s.moe_assign_b[sl_i], u64);
+                        mem_copy(cast(ptr_add(s.moe_v_x, sl_i * c.dim), *u8), cast(ptr_add(s.xb, b_src * c.dim), *const u8), c.dim * 4);
+                        if gu_bf16 { mem_copy(cast(ptr_add(s.moe_v_xbf, sl_i * c.dim), *u8), cast(ptr_add(s.xb_bf16, b_src * c.dim), *const u8), c.dim * 2); }
+                        if gu_sum  { mem_copy(cast(ptr_add(s.moe_v_xsm, sl_i * dim_g_a), *u8), cast(ptr_add(s.x_sum, b_src * dim_g), *const u8), dim_g * 4); }
+                        sl_i += nt;
+                    }
+                    spin_barrier_wait(bar, nt, &my_ep);
+
+                    // 3b. Phase A: Fine-grained (expert, 32-row group) Gate + Up + SwiGLU across ALL 12 threads!
+                    let tot_a: u64 = n_act * exp_g;
+                    let a0: u64 = (tot_a * wid) / nt;
+                    let a1: u64 = (tot_a * (wid + 1)) / nt;
+                    var ai_i: u64 = 0;
+                    while ai_i < n_act {
+                        let base_g: u64 = ai_i * exp_g;
+                        let lo_g: u64 = max(a0, base_g);
+                        let hi_g: u64 = min(a1, base_g + exp_g);
+                        if lo_g < hi_g {
+                            let g0: u64 = lo_g - base_g;
+                            let g1: u64 = hi_g - base_g;
+                            let r0: u64 = g0 << 5;
+                            let r1: u64 = g1 << 5;
+                            let eid: u64 = cast(s.moe_active_e[ai_i], u64);
+                            let off: u64 = cast(s.moe_exp_off[eid], u64);
+                            let m: u64   = cast(s.moe_exp_cnt[eid], u64);
+                            var wg_e: WeightMat = lw.moe_gate_exps;
+                            wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
+                            var wu_e: WeightMat = lw.moe_up_exps;
+                            wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
+                            let vx: *const f32   = ptr_add(s.moe_v_x,   off * c.dim);
+                            let vxbf: *const bf16 = ptr_add(s.moe_v_xbf, off * c.dim);
+                            let vxsm: *const f32 = ptr_add(s.moe_v_xsm, off * dim_g_a);
+                            let vhb: *f32        = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
+                            let vup: *f32        = ptr_add(s.moe_v_up,  off * c.expert_ffn_dim);
+                            mat_batch_dispatch(&wg_e, vx, vxbf, vxsm, vhb, m, c.expert_ffn_dim, r0, r1);
+                            mat_batch_dispatch(&wu_e, vx, vxbf, vxsm, vup, m, c.expert_ffn_dim, r0, r1);
+                            var j: u64 = 0;
+                            while j < m {
+                                let gp: *f32 = ptr_add(vhb, j * c.expert_ffn_dim);
+                                let up: *const f32 = ptr_add(vup, j * c.expert_ffn_dim);
+                                var r: u64 = r0;
+                                while r < r1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
+                                if exp_dn_bf16 { f32_to_bf16_vec(ptr_add(gp, r0), ptr_add(s.moe_v_hbf, (off + j) * c.expert_ffn_dim + r0), r1 - r0); }
+                                if exp_dn_sum  { prepare_x_sums(ptr_add(gp, r0), ptr_add(s.moe_v_hsm, (off + j) * exp_g + g0), r1 - r0); }
+                                j += 1;
+                            }
+                        }
+                        ai_i += 1;
+                    }
+                    spin_barrier_wait(bar, nt, &my_ep);
+
+                    // 3c. Phase B: Disjoint-column Down-projection + Direct Weighted Accumulate (ZERO reduction!)
+                    if dim_r0 < dim_r1 {
+                        let vout_w: *f32 = ptr_add(s.moe_v_out, wid * 8 * c.dim);
+                        ai_i = 0;
+                        while ai_i < n_act {
+                            let eid: u64 = cast(s.moe_active_e[ai_i], u64);
+                            let off: u64 = cast(s.moe_exp_off[eid], u64);
+                            let m: u64   = cast(s.moe_exp_cnt[eid], u64);
+                            var wd_e: WeightMat = lw.moe_down_exps;
+                            wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
+                            let vhb: *const f32   = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
+                            let vhbf: *const bf16 = ptr_add(s.moe_v_hbf, off * c.expert_ffn_dim);
+                            let vhsm: *const f32  = ptr_add(s.moe_v_hsm, off * exp_g);
+                            mat_batch_dispatch(&wd_e, vhb, vhbf, vhsm, vout_w, m, c.dim, dim_r0, dim_r1);
+                            var j: u64 = 0;
+                            while j < m {
+                                let b_dst: u64 = cast(s.moe_assign_b[off + j], u64);
+                                let wt: f32 = s.moe_assign_w[off + j];
+                                let dst_acc: *f32 = select(lw.has_hc, ptr_add(s.xb2, b_dst * c.dim), ptr_add(s.x, b_dst * c.dim));
+                                let src_o: *const f32 = ptr_add(vout_w, j * c.dim);
+                                var r: u64 = dim_r0;
+                                while r < dim_r1 { dst_acc[r] = fma(wt, src_o[r], dst_acc[r]); r += 1; }
+                                j += 1;
+                            }
+                            ai_i += 1;
+                        }
+                        if lw.has_hc {
+                            hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
+                        }
+                    }
+                    spin_barrier_wait(bar, nt, &my_ep);
+                } else {
                 let acc_w: *f32   = ptr_add(s.moe_t_acc, wid * PREFILL_TILE * c.dim);
                 let tx_w: *f32    = ptr_add(s.moe_t_x,   wid * PREFILL_TILE * c.dim);
                 let txbf_w: *bf16 = ptr_add(s.moe_t_xbf, wid * PREFILL_TILE * c.dim);
@@ -1777,6 +1928,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                     }
                 }
                 spin_barrier_wait(bar, nt, &my_ep);
+                } // end else (bt > 8)
             }
         } else {
             // 2f. Post-Attention RMSNorm for all bt tokens
@@ -1923,10 +2075,61 @@ fn transformer_forward_batch(
             tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
             compute_logits: is_last,
             is_mtp: false, h_in: null, save_h_dst: null, all_logits_dst: null, snap_mode: false,
+            df_n_taps: 0, df_tap_layers: null, df_tap_dst: null,
         };
         thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
         done += bt;
     }
+}
+
+// Prefill trunk while tapping target layer features [n_tok, n_taps * dim] for DFlash KV injection!
+fn transformer_forward_prefill_dflash(
+    mw: *const ModelWeights, s: *RunState,
+    pool: *ThreadPool, nt: u64,
+    tokens: *const u32, n_tok: u64, pos0: u64,
+    tap_layers: *const u64, n_taps: u64, tap_dst: *f32,
+    compute_logits: bool,
+) -> void {
+    let enc_d: u64 = n_taps * mw.cfg.dim;
+    var done: u64 = 0;
+    while done < n_tok {
+        let rem: u64 = n_tok - done;
+        let bt: u64 = select(rem >= PREFILL_TILE, PREFILL_TILE, rem);
+        let is_last: bool = (done + bt == n_tok) && compute_logits;
+        var bar: SpinBarrier;
+        bar.arrived = 0; bar.epoch = 0;
+        var ctx: ForwardBatchCtx = ForwardBatchCtx {
+            mw: mw, s: s, bar: &bar, nt: nt,
+            tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
+            compute_logits: is_last,
+            is_mtp: false, h_in: null, save_h_dst: null, all_logits_dst: null, snap_mode: false,
+            df_n_taps: n_taps, df_tap_layers: tap_layers,
+            df_tap_dst: ptr_add(tap_dst, done * enc_d),
+        };
+        thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
+        done += bt;
+    }
+}
+
+// Batched speculative verification for DFlash (bt <= 8): saves snapshots, target taps, and ALL bt logits!
+fn transformer_forward_verify_dflash(
+    mw: *const ModelWeights, s: *RunState,
+    pool: *ThreadPool, nt: u64,
+    tokens: *const u32, bt: u64, pos0: u64,
+    tap_layers: *const u64, n_taps: u64, tap_dst: *f32,
+) -> void {
+    var bar: SpinBarrier;
+    bar.arrived = 0; bar.epoch = 0;
+    var ctx: ForwardBatchCtx = ForwardBatchCtx {
+        mw: mw, s: s, bar: &bar, nt: nt,
+        tokens: tokens, bt: bt, pos0: pos0,
+        compute_logits: false,
+        is_mtp: false, h_in: null, save_h_dst: null,
+        all_logits_dst: s.mtp_verify_logits,
+        snap_mode: (bt > 1),
+        df_n_taps: n_taps, df_tap_layers: tap_layers, df_tap_dst: tap_dst,
+    };
+    thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
 }
 
 // Prefill trunk while saving pre-head hidden states [n_tok, mtp_h_dim] for MTP KV initialization!
@@ -1951,6 +2154,7 @@ fn transformer_forward_prefill_mtp(
             is_mtp: false, h_in: null,
             save_h_dst: ptr_add(h_dst, done * s.mtp_h_dim),
             all_logits_dst: null, snap_mode: false,
+            df_n_taps: 0, df_tap_layers: null, df_tap_dst: null,
         };
         thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
         done += bt;
@@ -1975,6 +2179,7 @@ fn transformer_forward_verify(
         save_h_dst: s.mtp_verify_h,
         all_logits_dst: s.mtp_verify_logits,
         snap_mode: (bt > 1),
+        df_n_taps: 0, df_tap_layers: null, df_tap_dst: null,
     };
     thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
 }
@@ -2005,6 +2210,7 @@ fn mtp_forward_batch(
             h_in: ptr_add(h_in, done * s.mtp_h_dim),
             save_h_dst: dst_h,
             all_logits_dst: null, snap_mode: false,
+            df_n_taps: 0, df_tap_layers: null, df_tap_dst: null,
         };
         thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
         done += bt;

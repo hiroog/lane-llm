@@ -560,9 +560,9 @@ fn mtp_lm_quant_worker(raw: *u8, wid: u64) -> void {
     }
 }
 
-// Build a 2x-smaller Q4_1_LANE draft lm_head in RAM for ultra-fast MTP drafting (target verify stays 100% lossless!)
+// Build a 2x-smaller Q4_1_LANE draft lm_head in RAM for ultra-fast MTP/DFlash drafting (target verify stays 100% lossless!)
 fn mtp_prepare_q4_lm_head(mw: *ModelWeights, pool: *ThreadPool) -> void {
-    if !mw.mtp.enabled || mw.mtp.has_q4_lm { return; }
+    if mw.mtp.has_q4_lm { return; }
     if mw.lm_head.kind == WeightKind.Q4_1_LANE || mw.lm_head.kind == WeightKind.GGUF_Q4_0 || mw.lm_head.kind == WeightKind.GGUF_Q4_K {
         return;
     }

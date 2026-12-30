@@ -304,16 +304,12 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     let ffn_g: u64 = c.ffn_dim >> 5;
     var my_ep: u64 = 0;
 
-    // 1. Load embeddings for batch tokens [0..bt) (parallel across tokens if bt > 1)
+    // 1. Load embeddings for batch tokens [0..bt) (supports quantized token_embd.weight too!)
     var b: u64 = wid;
     while b < bt {
         let tok_id: u64 = cast(ctx.tokens[b], u64);
         let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-        var i: u64 = 0;
-        while i < c.dim {
-            store_aligned(ptr_add(dst_x, i), load_16_f32(mw.embed_tokens.kind, mw.embed_tokens.data, tok_id * c.dim + i));
-            i += 16;
-        }
+        dequant_row_to_f32(&mw.embed_tokens, tok_id, dst_x);
         b += nt;
     }
     spin_barrier_wait(bar, nt, &my_ep);
@@ -342,8 +338,8 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     var l: u64 = 0;
     while l < c.n_layers {
         let lw: *const LayerWeights = &mw.layers[l];
-        let need_bf16: bool = (lw.wq.kind == WeightKind.BF16);
-        let need_sum: bool = (lw.wq.kind == WeightKind.Q4_1_LANE || lw.wq.kind == WeightKind.Q8_0_LANE || lw.wq.kind == WeightKind.GGUF_Q4_0);
+        let need_bf16: bool = (lw.wq.kind == WeightKind.BF16 || lw.wk.kind == WeightKind.BF16 || lw.wv.kind == WeightKind.BF16);
+        let need_sum: bool = (kind_needs_x_sum(lw.wq.kind) || kind_needs_x_sum(lw.wk.kind) || kind_needs_x_sum(lw.wv.kind));
 
         // 2a. Pre-Attention RMSNorm for all bt tokens
         b = wid;
@@ -397,7 +393,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
 
         // 2d. Parallel Causal GQA Attention + prepare x_bf16 / x_sum for o_proj
         let o_bf16: bool = (lw.wo.kind == WeightKind.BF16);
-        let o_sum: bool = (lw.wo.kind == WeightKind.Q4_1_LANE || lw.wo.kind == WeightKind.Q8_0_LANE || lw.wo.kind == WeightKind.GGUF_Q4_0);
+        let o_sum: bool = kind_needs_x_sum(lw.wo.kind);
         let hd_g: u64 = c.head_dim >> 5;
         hi = wid;
         while hi < head_tot {
@@ -427,8 +423,8 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
         spin_barrier_wait(bar, nt, &my_ep);
 
         // 2f. Post-Attention RMSNorm for all bt tokens
-        let gu_bf16: bool = (lw.w_gate.kind == WeightKind.BF16);
-        let gu_sum: bool = (lw.w_gate.kind == WeightKind.Q4_1_LANE || lw.w_gate.kind == WeightKind.Q8_0_LANE || lw.w_gate.kind == WeightKind.GGUF_Q4_0);
+        let gu_bf16: bool = (lw.w_gate.kind == WeightKind.BF16 || lw.w_up.kind == WeightKind.BF16);
+        let gu_sum: bool = (kind_needs_x_sum(lw.w_gate.kind) || kind_needs_x_sum(lw.w_up.kind));
         b = wid;
         while b < bt {
             rmsnorm_prepare(
@@ -442,7 +438,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
 
         // 2g. Batch Gate + Up + SwiGLU + prepare hb_bf16 / hb_sum for down_proj!
         let dn_bf16: bool = (lw.w_down.kind == WeightKind.BF16);
-        let dn_sum: bool = (lw.w_down.kind == WeightKind.Q4_1_LANE || lw.w_down.kind == WeightKind.Q8_0_LANE || lw.w_down.kind == WeightKind.GGUF_Q4_0);
+        let dn_sum: bool = kind_needs_x_sum(lw.w_down.kind);
         if ffn_r0 < ffn_r1 {
             mat_batch_dispatch(&lw.w_gate, s.xb, s.xb_bf16, s.x_sum, s.hb_gate, bt, c.ffn_dim, ffn_r0, ffn_r1);
             mat_batch_dispatch(&lw.w_up,   s.xb, s.xb_bf16, s.x_sum, s.hb_up,   bt, c.ffn_dim, ffn_r0, ffn_r1);
@@ -482,7 +478,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     if ctx.compute_logits {
         let last_b: u64 = bt - 1;
         let lm_bf16: bool = (mw.lm_head.kind == WeightKind.BF16);
-        let lm_sum: bool = (mw.lm_head.kind == WeightKind.Q4_1_LANE || mw.lm_head.kind == WeightKind.Q8_0_LANE || mw.lm_head.kind == WeightKind.GGUF_Q4_0);
+        let lm_sum: bool = kind_needs_x_sum(mw.lm_head.kind);
         if wid == 0 {
             rmsnorm_prepare(
                 ptr_add(s.x, last_b * c.dim), &mw.final_norm,

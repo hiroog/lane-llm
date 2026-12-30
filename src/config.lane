@@ -10,10 +10,13 @@ enum WeightKind: u8 {
     F32 = 0,
     F16 = 1,
     BF16 = 2,
-    Q8_0_LANE = 3,  // 64B-aligned cache-optimal Q8_0 (in_dim i8 + in_dim/32 bf16 scales)
+    Q8_0_LANE = 3,  // 64B-aligned cache-optimal Q8_0 (in_dim u8 + in_dim/32 bf16 scales)
     Q4_1_LANE = 4,  // 64B-aligned asymmetric Q4_1 (in_dim/2 u8 + in_dim/32 bf16 scales + mins)
     GGUF_Q4_0 = 5,  // Standard llama.cpp Q4_0 block (2B f16 scale + 16B nibbles = 18B / 32)
     GGUF_Q8_0 = 6,  // Standard llama.cpp Q8_0 block (2B f16 scale + 32B i8 = 34B / 32)
+    GGUF_Q4_K = 7,  // Standard llama.cpp Q4_K super-block (144B / 256 weights = 4.5 bpw)
+    GGUF_Q5_K = 8,  // Standard llama.cpp Q5_K super-block (176B / 256 weights = 5.5 bpw)
+    GGUF_Q6_K = 9,  // Standard llama.cpp Q6_K super-block (210B / 256 weights = 6.5625 bpw)
 }
 
 enum ArchKind: u8 {

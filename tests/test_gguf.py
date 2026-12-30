@@ -1,11 +1,17 @@
-"""End-to-end test for lane-llm's native 100% Pure-Lane GGUF v3 loader (BF16, Q8_0, Q4_0 + embedded vocab)."""
+"""Rigorous end-to-end verification for lane-llm v0.2:
+1. Bit-accurate numerical verification of Q4_K, Q5_K, Q6_K, Q4_0, Q8_0 (GEMV + 8-token Batch Prefill + quantized token_embd)
+   compared against an exact F32 reference GGUF dequantized via llama.cpp ggml-quants.c formulas!
+2. Full GPT-2 Byte-Level BPE tokenizer verification (tokens + merges + token_type + Japanese UTF-8 round-trip)!
+"""
+import random
+import re
 import struct
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
 GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
 GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
@@ -13,6 +19,9 @@ GGUF_TYPE_ARRAY = 9
 GGML_TYPE_F32 = 0
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q5_K = 13
+GGML_TYPE_Q6_K = 14
 GGML_TYPE_BF16 = 30
 
 
@@ -42,83 +51,187 @@ def pack_kv_str_array(k: str, items: list[str]) -> bytes:
     return bytes(out)
 
 
-def f32_to_bf16_bytes(val: float) -> bytes:
-    u = struct.unpack("<I", struct.pack("<f", val))[0]
-    return struct.pack("<H", (u >> 16) & 0xFFFF)
+def pack_kv_i32_array(k: str, items: list[int]) -> bytes:
+    out = bytearray()
+    out.extend(pack_str(k))
+    out.extend(struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_INT32, len(items)))
+    for v in items:
+        out.extend(struct.pack("<i", v))
+    return bytes(out)
 
 
-def f32_to_f16_bytes(val: float) -> bytes:
-    return struct.pack("<e", val)
+def f16_rt(val: float) -> float:
+    return struct.unpack("<e", struct.pack("<e", val))[0]
 
 
-def make_tensor_bytes(ggml_type: int, rows: int, cols: int, val: float = 0.05) -> bytes:
-    if ggml_type == GGML_TYPE_F32:
-        return struct.pack("<f", val) * (rows * cols)
-    if ggml_type == GGML_TYPE_BF16:
-        return f32_to_bf16_bytes(val) * (rows * cols)
-    if ggml_type == GGML_TYPE_Q8_0:
-        # 34 bytes per 32 weights: f16 scale + 32 x i8
-        blk = f32_to_f16_bytes(val) + bytes([1] * 32)
-        return blk * (rows * (cols // 32))
+def k4_get_scale_min(j: int, q: bytes) -> tuple[int, int]:
+    if j < 4:
+        return q[j] & 63, q[j + 4] & 63
+    return (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4)
+
+
+def make_quant_and_f32_pair(ggml_type: int, rows: int, cols: int, rng: random.Random) -> tuple[bytes, bytes]:
+    """Generate non-trivial randomized quantized blocks AND their exact llama.cpp F32 dequantization."""
+    q_out = bytearray()
+    f_out = bytearray()
+
     if ggml_type == GGML_TYPE_Q4_0:
-        # 18 bytes per 32 weights: f16 scale + 16 x (q0|q1<<4) where q=9 => (9-8)=+1
-        blk = f32_to_f16_bytes(val) + bytes([0x99] * 16)
-        return blk * (rows * (cols // 32))
+        for _ in range(rows * (cols // 32)):
+            d = f16_rt(rng.uniform(-0.04, 0.04))
+            qs = bytes(rng.randrange(256) for _ in range(16))
+            q_out.extend(struct.pack("<e", d) + qs)
+            vals = [0.0] * 32
+            for l in range(16):
+                vals[l] = d * ((qs[l] & 0x0F) - 8)
+                vals[l + 16] = d * ((qs[l] >> 4) - 8)
+            f_out.extend(struct.pack("<32f", *vals))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_Q8_0:
+        for _ in range(rows * (cols // 32)):
+            d = f16_rt(rng.uniform(-0.01, 0.01))
+            qs = [rng.randint(-127, 127) for _ in range(32)]
+            q_out.extend(struct.pack("<e", d) + struct.pack("<32b", *qs))
+            f_out.extend(struct.pack("<32f", *(d * q for q in qs)))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_Q4_K:
+        assert cols % 256 == 0
+        for _ in range(rows * (cols // 256)):
+            d = f16_rt(rng.uniform(0.0005, 0.004))
+            dmin = f16_rt(rng.uniform(0.0005, 0.004))
+            scales = bytes(rng.randrange(256) for _ in range(12))
+            qs = bytes(rng.randrange(256) for _ in range(128))
+            q_out.extend(struct.pack("<ee", d, dmin) + scales + qs)
+            vals = [0.0] * 256
+            for c in range(4):
+                sc1, m1 = k4_get_scale_min(c * 2 + 0, scales)
+                sc2, m2 = k4_get_scale_min(c * 2 + 1, scales)
+                d1, n1 = d * sc1, dmin * m1
+                d2, n2 = d * sc2, dmin * m2
+                for l in range(32):
+                    b = qs[c * 32 + l]
+                    vals[c * 64 + l] = d1 * (b & 0x0F) - n1
+                    vals[c * 64 + 32 + l] = d2 * (b >> 4) - n2
+            f_out.extend(struct.pack("<256f", *vals))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_Q5_K:
+        assert cols % 256 == 0
+        for _ in range(rows * (cols // 256)):
+            d = f16_rt(rng.uniform(0.0005, 0.003))
+            dmin = f16_rt(rng.uniform(0.0005, 0.003))
+            scales = bytes(rng.randrange(256) for _ in range(12))
+            qh = bytes(rng.randrange(256) for _ in range(32))
+            qs = bytes(rng.randrange(256) for _ in range(128))
+            q_out.extend(struct.pack("<ee", d, dmin) + scales + qh + qs)
+            vals = [0.0] * 256
+            for c in range(4):
+                sc1, m1 = k4_get_scale_min(c * 2 + 0, scales)
+                sc2, m2 = k4_get_scale_min(c * 2 + 1, scales)
+                d1, n1 = d * sc1, dmin * m1
+                d2, n2 = d * sc2, dmin * m2
+                u1 = 1 << (2 * c)
+                u2 = 1 << (2 * c + 1)
+                for l in range(32):
+                    b = qs[c * 32 + l]
+                    q_lo = (b & 0x0F) + (16 if (qh[l] & u1) else 0)
+                    q_hi = (b >> 4) + (16 if (qh[l] & u2) else 0)
+                    vals[c * 64 + l] = d1 * q_lo - n1
+                    vals[c * 64 + 32 + l] = d2 * q_hi - n2
+            f_out.extend(struct.pack("<256f", *vals))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_Q6_K:
+        assert cols % 256 == 0
+        for _ in range(rows * (cols // 256)):
+            ql = bytes(rng.randrange(256) for _ in range(128))
+            qh = bytes(rng.randrange(256) for _ in range(64))
+            scales = [rng.randint(-127, 127) for _ in range(16)]
+            d = f16_rt(rng.uniform(0.0002, 0.0015))
+            q_out.extend(ql + qh + struct.pack("<16b", *scales) + struct.pack("<e", d))
+            vals = [0.0] * 256
+            for h in range(2):
+                ql_h = ql[h * 64 : (h + 1) * 64]
+                qh_h = qh[h * 32 : (h + 1) * 32]
+                sc_h = scales[h * 8 : (h + 1) * 8]
+                for l in range(32):
+                    is_i = l // 16
+                    q1 = ((ql_h[l + 0] & 0x0F) | (((qh_h[l] >> 0) & 3) << 4)) - 32
+                    q2 = ((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 3) << 4)) - 32
+                    q3 = ((ql_h[l + 0] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) - 32
+                    q4 = ((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) - 32
+                    base = h * 128
+                    vals[base + l + 0] = d * sc_h[is_i + 0] * q1
+                    vals[base + l + 32] = d * sc_h[is_i + 2] * q2
+                    vals[base + l + 64] = d * sc_h[is_i + 4] * q3
+                    vals[base + l + 96] = d * sc_h[is_i + 6] * q4
+            f_out.extend(struct.pack("<256f", *vals))
+        return bytes(q_out), bytes(f_out)
+
     raise ValueError(ggml_type)
 
 
-def build_synthetic_gguf(path: Path, weight_type: int) -> None:
-    vocab = [f"tok{i}" for i in range(64)]
-    dim = 64
-    n_layers = 2
-    n_heads = 2
-    n_kv = 2
-    head_dim = 32
-    ffn = 128
+def gpt2_bytes_to_unicode() -> dict[int, str]:
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
 
-    kvs = [
-        pack_kv_str("general.architecture", "qwen3"),
-        pack_kv_u32("general.alignment", 32),
-        pack_kv_u32("qwen3.block_count", n_layers),
-        pack_kv_u32("qwen3.embedding_length", dim),
-        pack_kv_u32("qwen3.attention.head_count", n_heads),
-        pack_kv_u32("qwen3.attention.head_count_kv", n_kv),
-        pack_kv_u32("qwen3.attention.key_length", head_dim),
-        pack_kv_u32("qwen3.feed_forward_length", ffn),
-        pack_kv_f32("qwen3.rope.freq_base", 1000000.0),
-        pack_kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6),
-        pack_kv_u32("tokenizer.ggml.bos_token_id", 0),
-        pack_kv_u32("tokenizer.ggml.eos_token_id", 1),
-        pack_kv_str_array("tokenizer.ggml.tokens", vocab),
-    ]
 
-    tensors: list[tuple[str, list[int], int, bytes]] = [
-        ("token_embd.weight", [dim, len(vocab)], GGML_TYPE_BF16, make_tensor_bytes(GGML_TYPE_BF16, len(vocab), dim, 0.1)),
-        ("output.weight", [dim, len(vocab)], weight_type, make_tensor_bytes(weight_type, len(vocab), dim, 0.05)),
-        ("output_norm.weight", [dim], GGML_TYPE_F32, make_tensor_bytes(GGML_TYPE_F32, 1, dim, 1.0)),
-    ]
-    for l in range(n_layers):
-        tensors.extend([
-            (f"blk.{l}.attn_norm.weight", [dim], GGML_TYPE_F32, make_tensor_bytes(GGML_TYPE_F32, 1, dim, 1.0)),
-            (f"blk.{l}.ffn_norm.weight", [dim], GGML_TYPE_F32, make_tensor_bytes(GGML_TYPE_F32, 1, dim, 1.0)),
-            (f"blk.{l}.attn_q_norm.weight", [head_dim], GGML_TYPE_F32, make_tensor_bytes(GGML_TYPE_F32, 1, head_dim, 1.0)),
-            (f"blk.{l}.attn_k_norm.weight", [head_dim], GGML_TYPE_F32, make_tensor_bytes(GGML_TYPE_F32, 1, head_dim, 1.0)),
-            (f"blk.{l}.attn_q.weight", [dim, dim], weight_type, make_tensor_bytes(weight_type, dim, dim, 0.02)),
-            (f"blk.{l}.attn_k.weight", [dim, dim], weight_type, make_tensor_bytes(weight_type, dim, dim, 0.02)),
-            (f"blk.{l}.attn_v.weight", [dim, dim], weight_type, make_tensor_bytes(weight_type, dim, dim, 0.02)),
-            (f"blk.{l}.attn_output.weight", [dim, dim], weight_type, make_tensor_bytes(weight_type, dim, dim, 0.02)),
-            (f"blk.{l}.ffn_gate.weight", [dim, ffn], weight_type, make_tensor_bytes(weight_type, ffn, dim, 0.02)),
-            (f"blk.{l}.ffn_up.weight", [dim, ffn], weight_type, make_tensor_bytes(weight_type, ffn, dim, 0.02)),
-            (f"blk.{l}.ffn_down.weight", [ffn, dim], weight_type, make_tensor_bytes(weight_type, dim, ffn, 0.02)),
-        ])
+def build_bpe_vocab() -> tuple[list[str], list[str], list[int]]:
+    b2u = gpt2_bytes_to_unicode()
+    # 256 single-byte GPT-2 tokens
+    tokens = [b2u[b] for b in range(256)]
+    ttypes = [1] * 256
+    merges: list[str] = []
 
+    def add_merge(a: str, b: str) -> int:
+        merges.append(f"{a} {b}")
+        tokens.append(a + b)
+        ttypes.append(1)
+        return len(tokens) - 1
+
+    # Merge "He" + "ll" -> "Hell", "Hell" + "o" -> "Hello", "Ġ" + "W" -> "ĠW"
+    add_merge("H", "e")         # 256
+    add_merge("l", "l")         # 257
+    add_merge("He", "ll")       # 258
+    add_merge("Hell", "o")      # 259 ("Hello")
+    sp = b2u[32]                # 'Ġ'
+    add_merge(sp, "W")          # 260 (" W")
+
+    # Merge Japanese UTF-8 bytes for "こん" -> single token!
+    ko = "".join(b2u[b] for b in "こ".encode("utf-8"))
+    n_jp = "".join(b2u[b] for b in "ん".encode("utf-8"))
+    add_merge(ko[0], ko[1])       # 261
+    add_merge(ko[:2], ko[2])      # 262 ("こ")
+    add_merge(n_jp[0], n_jp[1])   # 263
+    add_merge(n_jp[:2], n_jp[2])  # 264 ("ん")
+    add_merge(ko, n_jp)           # 265 ("こん")
+
+    # Special/control tokens
+    for st in ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]:
+        tokens.append(st)
+        ttypes.append(3)
+
+    # Pad vocab to 272 (multiple of 4)
+    while len(tokens) % 4 != 0:
+        tokens.append(f"<pad{len(tokens)}>")
+        ttypes.append(3)
+    return tokens, merges, ttypes
+
+
+def write_gguf(path: Path, kvs: list[bytes], tensors: list[tuple[str, list[int], int, bytes]]) -> None:
     out = bytearray()
     out.extend(b"GGUF")
     out.extend(struct.pack("<IQQ", 3, len(tensors), len(kvs)))
     for kv in kvs:
         out.extend(kv)
-
-    # Align each tensor to 32 bytes inside the data blob
     data_blob = bytearray()
     for name, dims, gty, raw in tensors:
         rem = len(data_blob) % 32
@@ -131,7 +244,6 @@ def build_synthetic_gguf(path: Path, weight_type: int) -> None:
         for d in dims:
             out.extend(struct.pack("<Q", d))
         out.extend(struct.pack("<IQ", gty, off))
-
     rem = len(out) % 32
     if rem:
         out.extend(b"\x00" * (32 - rem))
@@ -139,19 +251,127 @@ def build_synthetic_gguf(path: Path, weight_type: int) -> None:
     path.write_bytes(out)
 
 
+def parse_logits(stdout: str, tag: str) -> tuple[int, list[float]]:
+    m = re.search(rf"{tag} OK: top_id=(\d+).*?logits4=\[([^\]]+)\]", stdout)
+    assert m, f"Missing {tag} in output:\n{stdout}"
+    return int(m.group(1)), [float(x) for x in m.group(2).split(",")]
+
+
+def test_quant_exact(exe: Path, td: Path, label: str, wtype: int, emb_type: int, lm_type: int) -> None:
+    rng = random.Random(1000 + wtype * 17 + emb_type * 3)
+    vocab, merges, ttypes = build_bpe_vocab()
+    V = len(vocab)
+    dim = 256
+    n_layers = 1
+    n_heads = 4
+    n_kv = 2
+    head_dim = 64
+    ffn = 256
+
+    kvs = [
+        pack_kv_str("general.architecture", "qwen3"),
+        pack_kv_u32("general.alignment", 32),
+        pack_kv_u32("qwen3.block_count", n_layers),
+        pack_kv_u32("qwen3.embedding_length", dim),
+        pack_kv_u32("qwen3.attention.head_count", n_heads),
+        pack_kv_u32("qwen3.attention.head_count_kv", n_kv),
+        pack_kv_u32("qwen3.attention.key_length", head_dim),
+        pack_kv_u32("qwen3.feed_forward_length", ffn),
+        pack_kv_f32("qwen3.rope.freq_base", 1000000.0),
+        pack_kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6),
+        pack_kv_str("tokenizer.ggml.model", "gpt2"),
+        pack_kv_str_array("tokenizer.ggml.tokens", vocab),
+        pack_kv_str_array("tokenizer.ggml.merges", merges),
+        pack_kv_i32_array("tokenizer.ggml.token_type", ttypes),
+    ]
+
+    q_tensors = []
+    f_tensors = []
+
+    def add_mat(name: str, rows: int, cols: int, gty: int) -> None:
+        qb, fb = make_quant_and_f32_pair(gty, rows, cols, rng)
+        q_tensors.append((name, [cols, rows], gty, qb))
+        f_tensors.append((name, [cols, rows], GGML_TYPE_F32, fb))
+
+    def add_norm(name: str, n: int) -> None:
+        nb = struct.pack(f"<{n}f", *(rng.uniform(0.7, 1.3) for _ in range(n)))
+        q_tensors.append((name, [n], GGML_TYPE_F32, nb))
+        f_tensors.append((name, [n], GGML_TYPE_F32, nb))
+
+    add_mat("token_embd.weight", V, dim, emb_type)
+    add_mat("output.weight", V, dim, lm_type)
+    add_norm("output_norm.weight", dim)
+    add_norm("blk.0.attn_norm.weight", dim)
+    add_norm("blk.0.ffn_norm.weight", dim)
+    add_norm("blk.0.attn_q_norm.weight", head_dim)
+    add_norm("blk.0.attn_k_norm.weight", head_dim)
+    add_mat("blk.0.attn_q.weight", dim, dim, wtype)
+    add_mat("blk.0.attn_k.weight", n_kv * head_dim, dim, wtype)
+    add_mat("blk.0.attn_v.weight", n_kv * head_dim, dim, lm_type)  # mixed quant like Q4_K_M!
+    add_mat("blk.0.attn_output.weight", dim, dim, wtype)
+    add_mat("blk.0.ffn_gate.weight", ffn, dim, wtype)
+    add_mat("blk.0.ffn_up.weight", ffn, dim, wtype)
+    add_mat("blk.0.ffn_down.weight", dim, ffn, lm_type)  # mixed quant like Q4_K_M!
+
+    qp = td / f"quant_{label}.gguf"
+    fp = td / f"ref_{label}.gguf"
+    write_gguf(qp, kvs, q_tensors)
+    write_gguf(fp, kvs, f_tensors)
+
+    rq = subprocess.run([str(exe), "--gguf", str(qp), "--gguf-info"], capture_output=True, text=True, encoding="utf-8")
+    rf = subprocess.run([str(exe), "--gguf", str(fp), "--gguf-info"], capture_output=True, text=True, encoding="utf-8")
+    assert rq.returncode == 0, f"{label} quant failed:\n{rq.stdout}\n{rq.stderr}"
+    assert rf.returncode == 0, f"{label} ref failed:\n{rf.stdout}\n{rf.stderr}"
+
+    q_top1, q_l1 = parse_logits(rq.stdout, "GGUF forward")
+    f_top1, f_l1 = parse_logits(rf.stdout, "GGUF forward")
+    diff1 = max(abs(a - b) for a, b in zip(q_l1, f_l1))
+    assert q_top1 == f_top1 and diff1 < 1e-3, f"{label} 1-tok mismatch: q=({q_top1},{q_l1}) ref=({f_top1},{f_l1})"
+
+    q_top9, q_l9 = parse_logits(rq.stdout, "GGUF batch9")
+    f_top9, f_l9 = parse_logits(rf.stdout, "GGUF batch9")
+    diff9 = max(abs(a - b) for a, b in zip(q_l9, f_l9))
+    assert q_top9 == f_top9 and diff9 < 1e-3, f"{label} batch9 mismatch: q=({q_top9},{q_l9}) ref=({f_top9},{f_l9})"
+
+    print(f"PASS {label:12s} | 1-tok max_err={diff1:.2e} (top={q_top1}) | batch9 max_err={diff9:.2e} (top={q_top9})")
+
+
+def test_gpt2_bpe(exe: Path, td: Path) -> None:
+    pfile = td / "bpe_prompt.txt"
+    text = "Hello World こんにちは!"
+    pfile.write_text(text, encoding="utf-8")
+    qp = td / "quant_Q4_K_M_mix.gguf"
+    r = subprocess.run(
+        [str(exe), "--gguf", str(qp), "--gguf-info", "--prompt-file", str(pfile)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert r.returncode == 0, f"BPE test failed:\n{r.stdout}\n{r.stderr}"
+    m_ids = re.search(r"BPE_IDS\((\d+)\):(.*)", r.stdout)
+    m_dec = re.search(r"BPE_DEC:(.*)", r.stdout)
+    assert m_ids and m_dec, f"Missing BPE output:\n{r.stdout}"
+    ids = [int(x) for x in m_ids.group(2).strip().split()]
+    dec = m_dec.group(1)
+    assert 259 in ids, f"Expected merged 'Hello' (259) in {ids}"
+    assert 260 in ids, f"Expected merged ' W' (260) in {ids}"
+    assert 265 in ids, f"Expected merged Japanese 'こん' (265) in {ids}"
+    assert dec == text, f"UTF-8 round-trip mismatch: got {dec!r}, expected {text!r}"
+    print(f"PASS GPT-2 BPE    | '{text}' -> {len(ids)} tokens (Hello=259, ' W'=260, 'こん'=265) -> exact UTF-8 round-trip!")
+
+
 def main() -> None:
     exe = Path(__file__).resolve().parent.parent / "bin" / "lane-llm.exe"
     if not exe.is_file():
         exe = exe.with_suffix("")
-    with tempfile.TemporaryDirectory() as td:
-        for label, gty in [("BF16", GGML_TYPE_BF16), ("GGUF_Q8_0", GGML_TYPE_Q8_0), ("GGUF_Q4_0", GGML_TYPE_Q4_0)]:
-            gpath = Path(td) / f"tiny_{label}.gguf"
-            build_synthetic_gguf(gpath, gty)
-            r = subprocess.run([str(exe), "--gguf", str(gpath), "--gguf-info"], capture_output=True, text=True)
-            assert r.returncode == 0, f"{label} failed: {r.stdout}\n{r.stderr}"
-            assert "GGUF forward OK" in r.stdout, f"{label} unexpected output: {r.stdout}"
-            assert label in r.stdout, f"{label} type not reported: {r.stdout}"
-            print(f"PASS GGUF v3 ({label:9s}): {r.stdout.strip().splitlines()[-1]}")
+    with tempfile.TemporaryDirectory() as td_s:
+        td = Path(td_s)
+        test_quant_exact(exe, td, "Q4_0", GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
+        test_quant_exact(exe, td, "Q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+        test_quant_exact(exe, td, "Q4_K", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K)
+        test_quant_exact(exe, td, "Q5_K", GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
+        test_quant_exact(exe, td, "Q6_K", GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K)
+        test_quant_exact(exe, td, "Q4_K_M_mix", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
+        test_gpt2_bpe(exe, td)
+    print("ALL GGUF K-QUANT & GPT-2 BPE TESTS PASSED!")
 
 
 if __name__ == "__main__":

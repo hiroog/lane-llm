@@ -26,6 +26,9 @@ const GGML_TYPE_F32: u32  = 0;
 const GGML_TYPE_F16: u32  = 1;
 const GGML_TYPE_Q4_0: u32 = 2;
 const GGML_TYPE_Q8_0: u32 = 8;
+const GGML_TYPE_Q4_K: u32 = 12;
+const GGML_TYPE_Q5_K: u32 = 13;
+const GGML_TYPE_Q6_K: u32 = 14;
 const GGML_TYPE_BF16: u32 = 30;
 
 struct GgufReader {
@@ -116,7 +119,10 @@ fn ggml_to_weight_kind(gt: u32) -> WeightKind {
     if gt == GGML_TYPE_BF16 { return WeightKind.BF16; }
     if gt == GGML_TYPE_Q4_0 { return WeightKind.GGUF_Q4_0; }
     if gt == GGML_TYPE_Q8_0 { return WeightKind.GGUF_Q8_0; }
-    printf("lane-llm error: unsupported GGML tensor type %u (supported: F32/F16/BF16/Q4_0/Q8_0)\n", gt);
+    if gt == GGML_TYPE_Q4_K { return WeightKind.GGUF_Q4_K; }
+    if gt == GGML_TYPE_Q5_K { return WeightKind.GGUF_Q5_K; }
+    if gt == GGML_TYPE_Q6_K { return WeightKind.GGUF_Q6_K; }
+    printf("lane-llm error: unsupported GGML tensor type %u (supported: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K)\n", gt);
     exit(1);
     return WeightKind.BF16;
 }
@@ -138,6 +144,9 @@ struct GgufVocabSlice {
     has_merges: bool,
     merges_pos: u64,
     n_merges: u64,
+    has_token_types: bool,
+    token_types_pos: u64,
+    is_gpt2_bpe: bool,
 }
 
 fn gguf_find_tensor(
@@ -269,6 +278,17 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             mw.cfg.bos_token_id = cast(gr_read_uint_any(&r, vtype), u32);
         } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.eos_token_id") {
             mw.cfg.eos_token_id = cast(gr_read_uint_any(&r, vtype), u32);
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.model") && vtype == GGUF_TYPE_STRING {
+            var sl: u64 = 0;
+            let sp: *const u8 = gr_read_str(&r, &sl);
+            if sl == 4 && mem_eq(sp, "gpt2", 4) { vocab_out.is_gpt2_bpe = true; }
+        } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.token_type") && vtype == GGUF_TYPE_ARRAY {
+            let ety: u32 = gr_u32(&r);
+            let cnt: u64 = gr_u64(&r);
+            vocab_out.has_token_types = (ety == GGUF_TYPE_INT32 || ety == GGUF_TYPE_UINT32);
+            vocab_out.token_types_pos = r.pos;
+            var j: u64 = 0;
+            while j < cnt { gr_skip_val(&r, ety); j += 1; }
         } else if gguf_key_eq(kptr, klen, "tokenizer.ggml.tokens") && vtype == GGUF_TYPE_ARRAY {
             let ety: u32 = gr_u32(&r);
             let cnt: u64 = gr_u64(&r);

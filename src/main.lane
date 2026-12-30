@@ -153,17 +153,22 @@ fn append_user_turn(
 
 fn calc_active_weight_bytes_gb(mw: *const ModelWeights) -> f64 {
     let c: *const ModelConfig = &mw.cfg;
-    let l0: *const LayerWeights = &mw.layers[0];
-    let per_layer: u64 =
-        mat_storage_bytes(l0.wq.kind, l0.wq.rows, l0.wq.cols) +
-        mat_storage_bytes(l0.wk.kind, l0.wk.rows, l0.wk.cols) +
-        mat_storage_bytes(l0.wv.kind, l0.wv.rows, l0.wv.cols) +
-        mat_storage_bytes(l0.wo.kind, l0.wo.rows, l0.wo.cols) +
-        mat_storage_bytes(l0.w_gate.kind, l0.w_gate.rows, l0.w_gate.cols) +
-        mat_storage_bytes(l0.w_up.kind, l0.w_up.rows, l0.w_up.cols) +
-        mat_storage_bytes(l0.w_down.kind, l0.w_down.rows, l0.w_down.cols);
-    let lm_b: u64 = mat_storage_bytes(mw.lm_head.kind, mw.lm_head.rows, mw.lm_head.cols);
-    return cast(per_layer * c.n_layers + lm_b, f64) / 1e9;
+    var total: u64 = 0;
+    var l: u64 = 0;
+    while l < c.n_layers {
+        let lw: *const LayerWeights = &mw.layers[l];
+        total +=
+            mat_storage_bytes(lw.wq.kind, lw.wq.rows, lw.wq.cols) +
+            mat_storage_bytes(lw.wk.kind, lw.wk.rows, lw.wk.cols) +
+            mat_storage_bytes(lw.wv.kind, lw.wv.rows, lw.wv.cols) +
+            mat_storage_bytes(lw.wo.kind, lw.wo.rows, lw.wo.cols) +
+            mat_storage_bytes(lw.w_gate.kind, lw.w_gate.rows, lw.w_gate.cols) +
+            mat_storage_bytes(lw.w_up.kind, lw.w_up.rows, lw.w_up.cols) +
+            mat_storage_bytes(lw.w_down.kind, lw.w_down.rows, lw.w_down.cols);
+        l += 1;
+    }
+    total += mat_storage_bytes(mw.lm_head.kind, mw.lm_head.rows, mw.lm_head.cols);
+    return cast(total, f64) / 1e9;
 }
 
 fn weight_kind_name(k: WeightKind) -> *const u8 {
@@ -175,6 +180,9 @@ fn weight_kind_name(k: WeightKind) -> *const u8 {
         case WeightKind.Q4_1_LANE: { return "Q4_1"; }
         case WeightKind.GGUF_Q4_0: { return "GGUF_Q4_0"; }
         case WeightKind.GGUF_Q8_0: { return "GGUF_Q8_0"; }
+        case WeightKind.GGUF_Q4_K: { return "Q4_K"; }
+        case WeightKind.GGUF_Q5_K: { return "Q5_K"; }
+        case WeightKind.GGUF_Q6_K: { return "Q6_K"; }
     }
     return "?";
 }
@@ -245,11 +253,11 @@ fn run_turn(
 }
 
 fn print_usage() -> void {
-    printf("lane-llm v0.1 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
+    printf("lane-llm v0.2 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
     printf("Usage:\n");
     printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16]\n");
     printf("           [--chat | --bench | --prompt-file <utf8.txt> | \"<prompt>\"]\n");
-    printf("           [--max-tokens N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
+    printf("           [--max-tokens N] [--ctx N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
 }
 
 fn main(argc: i32, argv: **u8) -> i32 {
@@ -270,7 +278,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var temp_set: bool = false;
     var seed_set: bool = false;
     var max_tokens: u64 = 160;
+    var req_ctx: u64 = 0;
     var req_threads: u64 = 0;
+    var prompt_explicit: bool = false;
     var sc: SamplerConfig = sampler_default();
 
     var i: i32 = 1;
@@ -281,8 +291,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_eq(a, "--gguf") && i + 1 < argc { i += 1; gguf_path = argv[i]; }
         else if cstr_eq(a, "--tok") && i + 1 < argc { i += 1; tok_override = argv[i]; }
         else if cstr_eq(a, "--system") && i + 1 < argc { i += 1; system_prompt = argv[i]; }
-        else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; }
+        else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; prompt_explicit = true; }
         else if cstr_eq(a, "--max-tokens") && i + 1 < argc { i += 1; max_tokens = cast(atoi(argv[i]), u64); }
+        else if cstr_eq(a, "--ctx") && i + 1 < argc { i += 1; req_ctx = cast(atoi(argv[i]), u64); }
         else if cstr_eq(a, "--temp") && i + 1 < argc { i += 1; sc.temp = cast(atof(argv[i]), f32); temp_set = true; }
         else if cstr_eq(a, "--top-p") && i + 1 < argc { i += 1; sc.top_p = cast(atof(argv[i]), f32); }
         else if cstr_eq(a, "--threads") && i + 1 < argc { i += 1; req_threads = cast(atoi(argv[i]), u64); }
@@ -296,7 +307,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_eq(a, "--think") { enable_think = true; }
         else if cstr_eq(a, "--no-think") { enable_think = false; }
         else if cstr_ends_with(a, ".gguf") { gguf_path = a; }
-        else { prompt = a; }
+        else { prompt = a; prompt_explicit = true; }
         i += 1;
     }
 
@@ -335,7 +346,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         if tok_override != null {
             tok = tok_load_ltkn(tok_override);
         } else {
-            tok = tok_load_from_gguf(&mw.mf, &gvocab);
+            tok = tok_load_from_gguf(&mw.mf, &gvocab, &mw.cfg);
         }
     } else {
         var st_p: ByteBuf = path_join_cstr(model_dir, "model.safetensors");
@@ -346,9 +357,11 @@ fn main(argc: i32, argv: **u8) -> i32 {
         tok = tok_load_ltkn(eff_tok);
         bytebuf_destroy(&st_p); bytebuf_destroy(&cf_p); bytebuf_destroy(&tk_p);
     }
+    if req_ctx > 0 { mw.cfg.max_seq = req_ctx; }
 
     let nt_cpus: u64 = thread_cpu_count();
-    let nt_def: u64 = select(quant_mode == 2, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
+    let is_q4_like: bool = (quant_mode == 2 || mw.layers[0].wq.kind == WeightKind.GGUF_Q4_K || mw.layers[0].wq.kind == WeightKind.GGUF_Q5_K);
+    let nt_def: u64 = select(is_q4_like, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
     let nt: u64 = select(req_threads > 0, req_threads, nt_def);
     var pool: ThreadPool = thread_pool_create(nt);
 
@@ -365,20 +378,54 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var state: RunState = run_state_create(&mw.cfg);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
-    printf("lane-llm v0.1 | %s | L=%llu D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms (quant %.1f ms) | %.1f MB\n",
-        weight_kind_name(mw.layers[0].wq.kind),
+    printf("lane-llm v0.2 | %s/%s | L=%llu D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms (quant %.1f ms) | %.1f MB\n",
+        weight_kind_name(mw.layers[0].wq.kind), weight_kind_name(mw.lm_head.kind),
         mw.cfg.n_layers, mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
         nt, total_load_ms, quant_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
     );
     fflush(null);
 
     if gguf_info_only {
-        // Verify forward pass on token 0 for synthetic GGUF self-test
+        // Verify both 1-token GEMV and 9-token (tile=8 + tail=1) Batch Prefill GEMM!
         var t0_arr: [u32; 1];
         t0_arr[0] = 0;
         transformer_forward_batch(&mw, &state, &pool, nt, &t0_arr[0], 1, 0, true);
         let top_id: u32 = sample_argmax(state.logits, mw.cfg.vocab_size);
-        printf("GGUF forward OK: top_id=%u logit=%.4f\n", top_id, cast(state.logits[cast(top_id, u64)], f64));
+        printf("GGUF forward OK: top_id=%u logit=%.5f logits4=[%.5f,%.5f,%.5f,%.5f]\n",
+            top_id,
+            cast(state.logits[cast(top_id, u64)], f64),
+            cast(state.logits[0], f64), cast(state.logits[1], f64),
+            cast(state.logits[2], f64), cast(state.logits[3], f64),
+        );
+        var b9: [u32; 9];
+        var bk: u64 = 0;
+        while bk < 9 { b9[bk] = cast(bk % mw.cfg.vocab_size, u32); bk += 1; }
+        transformer_forward_batch(&mw, &state, &pool, nt, &b9[0], 9, 0, true);
+        let top_b: u32 = sample_argmax(state.logits, mw.cfg.vocab_size);
+        printf("GGUF batch9 OK: top_id=%u logits4=[%.5f,%.5f,%.5f,%.5f]\n",
+            top_b,
+            cast(state.logits[0], f64), cast(state.logits[1], f64),
+            cast(state.logits[2], f64), cast(state.logits[3], f64),
+        );
+        if prompt_explicit {
+            var enc_ids: [u32; 256];
+            var enc_cnt: u64 = 0;
+            tok_encode(&tok, prompt, cstr_len(prompt), &enc_ids[0], &enc_cnt, 256);
+            printf("BPE_IDS(%llu):", enc_cnt);
+            var ek: u64 = 0;
+            while ek < enc_cnt { printf(" %u", enc_ids[ek]); ek += 1; }
+            printf("\nBPE_DEC:");
+            fflush(null);
+            ek = 0;
+            while ek < enc_cnt {
+                var pl: u64 = 0;
+                let pp: *const u8 = tok_decode(&tok, enc_ids[ek], &pl);
+                stdout_write(pp, pl);
+                ek += 1;
+            }
+            printf("\n");
+        }
+        if prompt_buf != null { free_bytes(prompt_buf); }
         thread_pool_destroy(&pool); run_state_free(&state); tok_free(&tok); model_weights_free(&mw);
         return 0;
     }

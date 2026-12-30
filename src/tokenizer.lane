@@ -2,6 +2,7 @@
 import "std/mem.lane";
 import "std/io.lane";
 import "mmap.lane";
+import "config.lane";
 import "gguf.lane";
 
 const MERGE_HT_SIZE: u64 = 524288;
@@ -55,6 +56,9 @@ fn tok_ht_insert(ht: *MergeSlot, a: u32, b: u32, rank: u32, merged: u32) -> void
             ht[slot].merged = merged;
             return;
         }
+        if ht[slot].key == key {
+            return;
+        }
         slot = (slot + 1) & MERGE_HT_MASK;
     }
 }
@@ -104,8 +108,114 @@ fn tok_load_ltkn(path: *const u8) -> Tokenizer {
     return t;
 }
 
-// Load tokenizer directly from GGUF embedded `tokenizer.ggml.tokens` (zero-copy mmap!)
-fn tok_load_from_gguf(mf: *const MappedFile, vs: *const GgufVocabSlice) -> Tokenizer {
+// ==================== GGUF Embedded GPT-2 Byte-Level BPE Loader ====================
+
+const STR_HT_SIZE: u64 = 524288;
+const STR_HT_MASK: u64 = 524287;
+
+struct StrIdSlot {
+    ptr: *const u8,
+    len: u32,
+    id: u32,
+}
+
+fn fnv1a_bytes(p: *const u8, len: u64) -> u64 {
+    var h: u64 = 14695981039346656037;
+    var i: u64 = 0;
+    while i < len {
+        h ^= cast(p[i], u64);
+        h *= 1099511628211;
+        i += 1;
+    }
+    return h & STR_HT_MASK;
+}
+
+fn str_ht_insert(ht: *StrIdSlot, p: *const u8, len: u64, id: u32) -> void {
+    var slot: u64 = fnv1a_bytes(p, len);
+    loop {
+        if ht[slot].ptr == null {
+            ht[slot].ptr = p;
+            ht[slot].len = cast(len, u32);
+            ht[slot].id = id;
+            return;
+        }
+        if cast(ht[slot].len, u64) == len && mem_eq(ht[slot].ptr, p, len) {
+            return;
+        }
+        slot = (slot + 1) & STR_HT_MASK;
+    }
+}
+
+fn str_ht_lookup(ht: *const StrIdSlot, p: *const u8, len: u64, out_id: *u32) -> bool {
+    var slot: u64 = fnv1a_bytes(p, len);
+    loop {
+        if ht[slot].ptr == null { return false; }
+        if cast(ht[slot].len, u64) == len && mem_eq(ht[slot].ptr, p, len) {
+            *out_id = ht[slot].id;
+            return true;
+        }
+        slot = (slot + 1) & STR_HT_MASK;
+    }
+    return false;
+}
+
+// Build inverse GPT-2 byte-level BPE map: unicode codepoint [0..323] -> raw byte [0..255] (or -1)
+fn build_gpt2_u2b_table(u2b: *i32) -> void {
+    var i: u64 = 0;
+    while i < 324 { u2b[i] = -1; i += 1; }
+    var is_direct: [u8; 256];
+    mem_zero(&is_direct[0], 256);
+    var b: u64 = 33;
+    while b <= 126 { is_direct[b] = 1; u2b[b] = cast(b, i32); b += 1; }
+    b = 161;
+    while b <= 172 { is_direct[b] = 1; u2b[b] = cast(b, i32); b += 1; }
+    b = 174;
+    while b <= 255 { is_direct[b] = 1; u2b[b] = cast(b, i32); b += 1; }
+    var n: u64 = 0;
+    b = 0;
+    while b < 256 {
+        if is_direct[b] == 0 {
+            u2b[256 + n] = cast(b, i32);
+            n += 1;
+        }
+        b += 1;
+    }
+}
+
+// Decode a GPT-2 BPE unicode string into raw UTF-8 bytes; returns written length
+fn gpt2_unmap_token(src: *const u8, slen: u64, u2b: *const i32, dst: *u8) -> u64 {
+    var i: u64 = 0;
+    var o: u64 = 0;
+    while i < slen {
+        let c0: u32 = cast(src[i], u32);
+        var cp: u32 = c0;
+        var adv: u64 = 1;
+        if c0 < 0x80 {
+            cp = c0; adv = 1;
+        } else if (c0 & 0xE0) == 0xC0 && i + 1 < slen {
+            cp = ((c0 & 0x1F) << 6) | (cast(src[i + 1], u32) & 0x3F);
+            adv = 2;
+        } else if (c0 & 0xF0) == 0xE0 && i + 2 < slen {
+            cp = ((c0 & 0x0F) << 12) | ((cast(src[i + 1], u32) & 0x3F) << 6) | (cast(src[i + 2], u32) & 0x3F);
+            adv = 3;
+        } else if (c0 & 0xF8) == 0xF0 && i + 3 < slen {
+            cp = ((c0 & 0x07) << 18) | ((cast(src[i + 1], u32) & 0x3F) << 12) | ((cast(src[i + 2], u32) & 0x3F) << 6) | (cast(src[i + 3], u32) & 0x3F);
+            adv = 4;
+        }
+        if cp < 324 && u2b[cast(cp, u64)] >= 0 {
+            dst[o] = cast(u2b[cast(cp, u64)], u8);
+            o += 1;
+        } else {
+            var k: u64 = 0;
+            while k < adv { dst[o] = src[i + k]; o += 1; k += 1; }
+        }
+        i += adv;
+    }
+    return o;
+}
+
+// Load full tokenizer directly from GGUF embedded `tokenizer.ggml.tokens` + `merges` (with GPT-2 BPE unmapping!)
+fn tok_load_from_gguf(mf: *const MappedFile, vs: *const GgufVocabSlice, cfg: *ModelConfig) -> Tokenizer {
     var t: Tokenizer;
     mem_zero(cast(&t, *u8), sizeof(Tokenizer));
     if !vs.has_tokens || vs.n_tokens == 0 {
@@ -116,17 +226,96 @@ fn tok_load_from_gguf(mf: *const MappedFile, vs: *const GgufVocabSlice) -> Token
     t.entries = cast(alloc_aligned64(vs.n_tokens * sizeof(TokEntry)), *TokEntry);
     t.ht = tok_ht_init();
 
+    var u2b: [i32; 324];
+    build_gpt2_u2b_table(&u2b[0]);
+
+    // Temporary raw-string -> token-id hash table for resolving `tokenizer.ggml.merges`
+    let str_ht: *StrIdSlot = cast(alloc_aligned64(STR_HT_SIZE * sizeof(StrIdSlot)), *StrIdSlot);
+    mem_zero(cast(str_ht, *u8), STR_HT_SIZE * sizeof(StrIdSlot));
+
+    // Pass 1: measure total raw bytes, populate str_ht, and auto-detect ChatML / thinking special token IDs
     var r: GgufReader = GgufReader { data: mf.data, size: mf.size, pos: vs.tokens_pos };
+    var total_bytes: u64 = 0;
     var v: u64 = 0;
     while v < vs.n_tokens {
         var sl: u64 = 0;
         let sp: *const u8 = gr_read_str(&r, &sl);
-        t.entries[v] = TokEntry { ptr: sp, len: cast(sl, u32) };
-        if sl == 1 {
-            t.byte_to_id[cast(sp[0], u64)] = cast(v, u32);
-        }
+        total_bytes += sl;
+        str_ht_insert(str_ht, sp, sl, cast(v, u32));
+
+        if sl == 12 && mem_eq(sp, "<|im_start|>", 12) { cfg.im_start_id = cast(v, u32); }
+        else if sl == 10 && mem_eq(sp, "<|im_end|>", 10) { cfg.eos_token_id = cast(v, u32); }
+        else if sl == 13 && mem_eq(sp, "<|endoftext|>", 13) { cfg.eos_token_id2 = cast(v, u32); }
+        else if sl == 10 && mem_eq(sp, "<|eot_id|>", 10) { cfg.eos_token_id = cast(v, u32); }
+        else if sl == 7 && mem_eq(sp, "<think>", 7) { cfg.think_open_id = cast(v, u32); }
+        else if sl == 8 && mem_eq(sp, "</think>", 8) { cfg.think_close_id = cast(v, u32); }
         v += 1;
     }
+
+    // Pass 2: decode (unmap GPT-2 byte-level unicode if applicable) into owned contiguous raw_buf
+    t.raw_buf = alloc_bytes(total_bytes + 16);
+    var out_off: u64 = 0;
+    r.pos = vs.tokens_pos;
+    let tok_types: *const i32 = select(vs.has_token_types, cast(ptr_add(mf.data, vs.token_types_pos), *const i32), cast(null, *const i32));
+    v = 0;
+    while v < vs.n_tokens {
+        var sl: u64 = 0;
+        let sp: *const u8 = gr_read_str(&r, &sl);
+        var is_ctrl: bool = false;
+        if tok_types != null {
+            let tt: i32 = tok_types[v];
+            if tt == 3 || tt == 4 { is_ctrl = true; }
+        }
+        let dst_p: *u8 = ptr_add(t.raw_buf, out_off);
+        var dlen: u64 = 0;
+        if vs.is_gpt2_bpe && !is_ctrl {
+            dlen = gpt2_unmap_token(sp, sl, &u2b[0], dst_p);
+        } else {
+            mem_copy(dst_p, sp, sl);
+            dlen = sl;
+        }
+        t.entries[v] = TokEntry { ptr: dst_p, len: cast(dlen, u32) };
+        if dlen == 1 && !is_ctrl {
+            t.byte_to_id[cast(dst_p[0], u64)] = cast(v, u32);
+        }
+        out_off += dlen;
+        v += 1;
+    }
+
+    // Pass 3: load all BPE merge rules from `tokenizer.ggml.merges` ("tokA tokB")
+    if vs.has_merges && vs.n_merges > 0 {
+        r.pos = vs.merges_pos;
+        var cat_buf: [u8; 512];
+        var mi: u64 = 0;
+        while mi < vs.n_merges {
+            var ml: u64 = 0;
+            let mp: *const u8 = gr_read_str(&r, &ml);
+            // Find ASCII space separating token A and token B
+            var sp_idx: u64 = 0;
+            while sp_idx < ml && mp[sp_idx] != ' ' { sp_idx += 1; }
+            if sp_idx > 0 && sp_idx + 1 < ml {
+                let len_a: u64 = sp_idx;
+                let len_b: u64 = ml - sp_idx - 1;
+                let pa: *const u8 = mp;
+                let pb: *const u8 = ptr_add(mp, sp_idx + 1);
+                var id_a: u32 = 0;
+                var id_b: u32 = 0;
+                var id_m: u32 = 0;
+                if str_ht_lookup(str_ht, pa, len_a, &id_a) && str_ht_lookup(str_ht, pb, len_b, &id_b) {
+                    if len_a + len_b <= 512 {
+                        mem_copy(&cat_buf[0], pa, len_a);
+                        mem_copy(&cat_buf[len_a], pb, len_b);
+                        if str_ht_lookup(str_ht, &cat_buf[0], len_a + len_b, &id_m) {
+                            tok_ht_insert(t.ht, id_a, id_b, cast(mi, u32), id_m);
+                        }
+                    }
+                }
+            }
+            mi += 1;
+        }
+    }
+
+    free_aligned64(cast(str_ht, *u8));
     return t;
 }
 

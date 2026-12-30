@@ -30,8 +30,249 @@ fn mat_storage_bytes(kind: WeightKind, rows: u64, cols: u64) -> u64 {
         case WeightKind.Q4_1_LANE: { return rows * q4_row_bytes(cols); }
         case WeightKind.GGUF_Q4_0: { return rows * (cols >> 5) * 18; }
         case WeightKind.GGUF_Q8_0: { return rows * (cols >> 5) * 34; }
+        case WeightKind.GGUF_Q4_K: { return rows * (cols >> 8) * 144; }
+        case WeightKind.GGUF_Q5_K: { return rows * (cols >> 8) * 176; }
+        case WeightKind.GGUF_Q6_K: { return rows * (cols >> 8) * 210; }
     }
     return 0;
+}
+
+@inline(always)
+fn kind_needs_x_sum(k: WeightKind) -> bool {
+    return k == WeightKind.Q4_1_LANE
+        || k == WeightKind.Q8_0_LANE
+        || k == WeightKind.GGUF_Q4_0
+        || k == WeightKind.GGUF_Q4_K
+        || k == WeightKind.GGUF_Q5_K;
+}
+
+@inline(always)
+fn k4_get_scale_min(j: u64, q: *const u8, sc_out: *u32, m_out: *u32) -> void {
+    if j < 4 {
+        *sc_out = cast(q[j] & 63, u32);
+        *m_out  = cast(q[j + 4] & 63, u32);
+    } else {
+        *sc_out = cast((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4), u32);
+        *m_out  = cast((q[j + 4] >> 4) | ((q[j] >> 6) << 4), u32);
+    }
+}
+
+@inline(always)
+fn sign_ext_i8_to_f32(b: u8) -> f32 {
+    let s: i32 = (cast(b, i32) << 24) >> 24;
+    return cast(s, f32);
+}
+
+// Universal single-row dequantizer (used for quantized token_embd.weight: F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K!)
+@hot
+@fastmath
+fn dequant_row_to_f32(mat: *const WeightMat, row: u64, dst: *f32) -> void {
+    let cols: u64 = mat.cols;
+    switch mat.kind {
+        case WeightKind.F32, WeightKind.F16, WeightKind.BF16: {
+            var i: u64 = 0;
+            while i < cols {
+                store_aligned(ptr_add(dst, i), load_16_f32(mat.kind, mat.data, row * cols + i));
+                i += 16;
+            }
+        }
+        case WeightKind.GGUF_Q4_0: {
+            let nb: u64 = cols >> 5;
+            let row_p: *const u8 = ptr_add(mat.data, row * nb * 18);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            let v8: f32x16 = splat(f32x16, 8.0);
+            var g: u64 = 0;
+            while g < nb {
+                let blk: *const u8 = ptr_add(row_p, g * 18);
+                let sc: f32x16 = splat(f32x16, cast(*cast(blk, *const f16), f32));
+                let bv: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 2)), i32x16);
+                let xb: u64 = g << 5;
+                store_aligned(ptr_add(dst, xb),      (cast(bv & mask15, f32x16) - v8) * sc);
+                store_aligned(ptr_add(dst, xb + 16), (cast(bv >> sh4, f32x16) - v8) * sc);
+                g += 1;
+            }
+        }
+        case WeightKind.GGUF_Q8_0: {
+            let nb: u64 = cols >> 5;
+            let row_p: *const u8 = ptr_add(mat.data, row * nb * 34);
+            let sh24: i32x16 = splat(i32x16, 24);
+            var g: u64 = 0;
+            while g < nb {
+                let blk: *const u8 = ptr_add(row_p, g * 34);
+                let sc: f32x16 = splat(f32x16, cast(*cast(blk, *const f16), f32));
+                let q0: i32x16 = (cast(load_unaligned(u8x16, ptr_add(blk, 2)), i32x16) << sh24) >> sh24;
+                let q1: i32x16 = (cast(load_unaligned(u8x16, ptr_add(blk, 18)), i32x16) << sh24) >> sh24;
+                let xb: u64 = g << 5;
+                store_aligned(ptr_add(dst, xb),      cast(q0, f32x16) * sc);
+                store_aligned(ptr_add(dst, xb + 16), cast(q1, f32x16) * sc);
+                g += 1;
+            }
+        }
+        case WeightKind.GGUF_Q4_K: {
+            let nsb: u64 = cols >> 8;
+            let row_p: *const u8 = ptr_add(mat.data, row * nsb * 144);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var sb: u64 = 0;
+            while sb < nsb {
+                let blk: *const u8 = ptr_add(row_p, sb * 144);
+                let d: f32 = cast(*cast(blk, *const f16), f32);
+                let dmin: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32);
+                let sc_p: *const u8 = ptr_add(blk, 4);
+                let qs_p: *const u8 = ptr_add(blk, 16);
+                let xb0: u64 = sb << 8;
+                var c: u64 = 0;
+                while c < 4 {
+                    var sc1: u32 = 0; var m1: u32 = 0;
+                    var sc2: u32 = 0; var m2: u32 = 0;
+                    k4_get_scale_min(c * 2 + 0, sc_p, &sc1, &m1);
+                    k4_get_scale_min(c * 2 + 1, sc_p, &sc2, &m2);
+                    let vd1: f32x16 = splat(f32x16, d * cast(sc1, f32));
+                    let vm1: f32x16 = splat(f32x16, dmin * cast(m1, f32));
+                    let vd2: f32x16 = splat(f32x16, d * cast(sc2, f32));
+                    let vm2: f32x16 = splat(f32x16, dmin * cast(m2, f32));
+                    let q0: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32)), i32x16);
+                    let q1: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32 + 16)), i32x16);
+                    let cb: u64 = xb0 + (c << 6);
+                    store_aligned(ptr_add(dst, cb + 0),  cast(q0 & mask15, f32x16) * vd1 - vm1);
+                    store_aligned(ptr_add(dst, cb + 16), cast(q1 & mask15, f32x16) * vd1 - vm1);
+                    store_aligned(ptr_add(dst, cb + 32), cast(q0 >> sh4, f32x16) * vd2 - vm2);
+                    store_aligned(ptr_add(dst, cb + 48), cast(q1 >> sh4, f32x16) * vd2 - vm2);
+                    c += 1;
+                }
+                sb += 1;
+            }
+        }
+        case WeightKind.GGUF_Q5_K: {
+            let nsb: u64 = cols >> 8;
+            let row_p: *const u8 = ptr_add(mat.data, row * nsb * 176);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let mask1: i32x16 = splat(i32x16, 1);
+            let mask2: i32x16 = splat(i32x16, 2);
+            let sh2: i32x16 = splat(i32x16, 2);
+            let sh3: i32x16 = splat(i32x16, 3);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var sb: u64 = 0;
+            while sb < nsb {
+                let blk: *const u8 = ptr_add(row_p, sb * 176);
+                let d: f32 = cast(*cast(blk, *const f16), f32);
+                let dmin: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32);
+                let sc_p: *const u8 = ptr_add(blk, 4);
+                var qh0: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 16)), i32x16);
+                var qh1: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 32)), i32x16);
+                let qs_p: *const u8 = ptr_add(blk, 48);
+                let xb0: u64 = sb << 8;
+                var c: u64 = 0;
+                while c < 4 {
+                    var sc1: u32 = 0; var m1: u32 = 0;
+                    var sc2: u32 = 0; var m2: u32 = 0;
+                    k4_get_scale_min(c * 2 + 0, sc_p, &sc1, &m1);
+                    k4_get_scale_min(c * 2 + 1, sc_p, &sc2, &m2);
+                    let vd1: f32x16 = splat(f32x16, d * cast(sc1, f32));
+                    let vm1: f32x16 = splat(f32x16, dmin * cast(m1, f32));
+                    let vd2: f32x16 = splat(f32x16, d * cast(sc2, f32));
+                    let vm2: f32x16 = splat(f32x16, dmin * cast(m2, f32));
+                    let q0: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32)), i32x16);
+                    let q1: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32 + 16)), i32x16);
+                    let v0l: i32x16 = (q0 & mask15) | ((qh0 & mask1) << sh4);
+                    let v1l: i32x16 = (q1 & mask15) | ((qh1 & mask1) << sh4);
+                    let v0h: i32x16 = (q0 >> sh4)   | ((qh0 & mask2) << sh3);
+                    let v1h: i32x16 = (q1 >> sh4)   | ((qh1 & mask2) << sh3);
+                    let cb: u64 = xb0 + (c << 6);
+                    store_aligned(ptr_add(dst, cb + 0),  cast(v0l, f32x16) * vd1 - vm1);
+                    store_aligned(ptr_add(dst, cb + 16), cast(v1l, f32x16) * vd1 - vm1);
+                    store_aligned(ptr_add(dst, cb + 32), cast(v0h, f32x16) * vd2 - vm2);
+                    store_aligned(ptr_add(dst, cb + 48), cast(v1h, f32x16) * vd2 - vm2);
+                    qh0 = qh0 >> sh2;
+                    qh1 = qh1 >> sh2;
+                    c += 1;
+                }
+                sb += 1;
+            }
+        }
+        case WeightKind.GGUF_Q6_K: {
+            let nsb: u64 = cols >> 8;
+            let row_p: *const u8 = ptr_add(mat.data, row * nsb * 210);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let mask3: i32x16 = splat(i32x16, 3);
+            let sh2: i32x16 = splat(i32x16, 2);
+            let sh4: i32x16 = splat(i32x16, 4);
+            let sh6: i32x16 = splat(i32x16, 6);
+            let v32: i32x16 = splat(i32x16, 32);
+            var sb: u64 = 0;
+            while sb < nsb {
+                let blk: *const u8 = ptr_add(row_p, sb * 210);
+                let ql_base: *const u8 = blk;
+                let qh_base: *const u8 = ptr_add(blk, 128);
+                let sc_base: *const u8 = ptr_add(blk, 192);
+                let d: f32 = cast(*cast(ptr_add(blk, 208), *const f16), f32);
+                var h: u64 = 0;
+                while h < 2 {
+                    let ql_h: *const u8 = ptr_add(ql_base, h * 64);
+                    let qh_h: *const u8 = ptr_add(qh_base, h * 32);
+                    let sc_h: *const u8 = ptr_add(sc_base, h * 8);
+                    let db: u64 = (sb << 8) + (h << 7);
+                    var is_i: u64 = 0;
+                    while is_i < 2 {
+                        let lo: u64 = is_i << 4;
+                        let ql0: i32x16 = cast(load_unaligned(u8x16, ptr_add(ql_h, lo)), i32x16);
+                        let ql1: i32x16 = cast(load_unaligned(u8x16, ptr_add(ql_h, 32 + lo)), i32x16);
+                        let qhv: i32x16 = cast(load_unaligned(u8x16, ptr_add(qh_h, lo)), i32x16);
+                        let q1: i32x16 = ((ql0 & mask15) | ((qhv & mask3) << sh4)) - v32;
+                        let q2: i32x16 = ((ql1 & mask15) | (((qhv >> sh2) & mask3) << sh4)) - v32;
+                        let q3: i32x16 = ((ql0 >> sh4)   | (((qhv >> sh4) & mask3) << sh4)) - v32;
+                        let q4: i32x16 = ((ql1 >> sh4)   | (((qhv >> sh6) & mask3) << sh4)) - v32;
+                        let s0: f32x16 = splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 0]));
+                        let s2: f32x16 = splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 2]));
+                        let s4: f32x16 = splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 4]));
+                        let s6: f32x16 = splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 6]));
+                        store_aligned(ptr_add(dst, db + lo + 0),  cast(q1, f32x16) * s0);
+                        store_aligned(ptr_add(dst, db + lo + 32), cast(q2, f32x16) * s2);
+                        store_aligned(ptr_add(dst, db + lo + 64), cast(q3, f32x16) * s4);
+                        store_aligned(ptr_add(dst, db + lo + 96), cast(q4, f32x16) * s6);
+                        is_i += 1;
+                    }
+                    h += 1;
+                }
+                sb += 1;
+            }
+        }
+        case WeightKind.Q8_0_LANE: {
+            let nb: u64 = cols >> 5;
+            let row_p: *const u8 = ptr_add(mat.data, row * q8_row_bytes(cols));
+            let sc_p: *const bf16 = cast(ptr_add(row_p, cols), *const bf16);
+            let v128: f32x16 = splat(f32x16, 128.0);
+            var g: u64 = 0;
+            while g < nb {
+                let xb: u64 = g << 5;
+                let sc: f32x16 = splat(f32x16, cast(sc_p[g], f32));
+                store_aligned(ptr_add(dst, xb),      (cast(cast(load_aligned(u8x16, ptr_add(row_p, xb)), i32x16), f32x16) - v128) * sc);
+                store_aligned(ptr_add(dst, xb + 16), (cast(cast(load_aligned(u8x16, ptr_add(row_p, xb + 16)), i32x16), f32x16) - v128) * sc);
+                g += 1;
+            }
+        }
+        case WeightKind.Q4_1_LANE: {
+            let nb: u64 = cols >> 5;
+            let qs_b: u64 = cols >> 1;
+            let sc_b: u64 = nb << 1;
+            let row_p: *const u8 = ptr_add(mat.data, row * q4_row_bytes(cols));
+            let sc_p: *const bf16 = cast(ptr_add(row_p, qs_b), *const bf16);
+            let mn_p: *const bf16 = cast(ptr_add(row_p, qs_b + sc_b), *const bf16);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var g: u64 = 0;
+            while g < nb {
+                let xb: u64 = g << 5;
+                let sc: f32x16 = splat(f32x16, cast(sc_p[g], f32));
+                let mn: f32x16 = splat(f32x16, cast(mn_p[g], f32));
+                let bv: i32x16 = cast(load_aligned(u8x16, ptr_add(row_p, g << 4)), i32x16);
+                store_aligned(ptr_add(dst, xb),      fma(cast(bv & mask15, f32x16), sc, mn));
+                store_aligned(ptr_add(dst, xb + 16), fma(cast(bv >> sh4, f32x16), sc, mn));
+                g += 1;
+            }
+        }
+    }
 }
 
 @inline(always)

@@ -398,19 +398,19 @@ fn main(argc: i32, argv: **u8) -> i32 {
         model_quantize_weights(&mw, WeightKind.Q4_1_LANE, &pool);
         quant_ms = time_now_ms() - tq0;
     }
-    var state: RunState = run_state_create(&mw.cfg);
+    var state: RunState = run_state_create(&mw.cfg, nt);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
     let disp_wk: WeightKind = select(mw.layers[0].is_moe, mw.layers[0].moe_gate_exps.kind, select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind));
     if mw.cfg.n_experts > 0 {
-        printf("lane-llm v0.4 | MoE %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active\n",
+        printf("lane-llm v0.5 | MoE %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active\n",
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.n_experts, mw.cfg.n_experts_used, mw.cfg.expert_ffn_dim, mw.cfg.vocab_size,
             nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
         );
     } else {
-        printf("lane-llm v0.4 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
+        printf("lane-llm v0.5 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
@@ -487,8 +487,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
         }
         let dec_ms: f64 = time_now_ms() - t_dec0;
         let bw: f64 = (calc_active_weight_bytes_gb(&mw) * 128.0) / (dec_ms * 1e-3);
-        printf("BENCH (%s, %lluT):\n", weight_kind_name(mw.layers[0].wq.kind), nt);
-        printf("  Batch Prefill (128 tok, tile=8): %7.1f ms | %6.1f tok/s\n", pf_ms, 128.0 / (pf_ms * 1e-3));
+        printf("BENCH (%s, %lluT):\n", weight_kind_name(disp_wk), nt);
+        printf("  Batch Prefill (128 tok, tile=%llu): %7.1f ms | %6.1f tok/s\n", PREFILL_TILE, pf_ms, 128.0 / (pf_ms * 1e-3));
         printf("  Decode        (128 tok)        : %7.1f ms | %6.1f tok/s | %.2f ms/tok | %.1f GB/s\n",
             dec_ms, 128.0 / (dec_ms * 1e-3), dec_ms / 128.0, bw);
     } else if chat_mode {

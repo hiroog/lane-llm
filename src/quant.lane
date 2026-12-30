@@ -21,6 +21,17 @@ fn q4_row_bytes(in_dim: u64) -> u64 {
     return (in_dim >> 1) + ((in_dim >> 5) << 2);
 }
 
+const IQ4NL_LUT: [f32; 16] = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0,
+];
+
+@inline(always)
+fn iq4nl_lookup16(idx: i32x16) -> f32x16 {
+    let all_m: mask16 = (idx == idx);
+    return gather(f32x16, &IQ4NL_LUT[0], idx, all_m, splat(f32x16, 0.0));
+}
+
 @inline(always)
 fn mat_storage_bytes(kind: WeightKind, rows: u64, cols: u64) -> u64 {
     switch kind {
@@ -33,6 +44,8 @@ fn mat_storage_bytes(kind: WeightKind, rows: u64, cols: u64) -> u64 {
         case WeightKind.GGUF_Q4_K: { return rows * (cols >> 8) * 144; }
         case WeightKind.GGUF_Q5_K: { return rows * (cols >> 8) * 176; }
         case WeightKind.GGUF_Q6_K: { return rows * (cols >> 8) * 210; }
+        case WeightKind.GGUF_IQ4_NL: { return rows * (cols >> 5) * 18; }
+        case WeightKind.GGUF_IQ4_XS: { return rows * (cols >> 8) * 136; }
     }
     return 0;
 }
@@ -234,6 +247,50 @@ fn dequant_row_to_f32(mat: *const WeightMat, row: u64, dst: *f32) -> void {
                         is_i += 1;
                     }
                     h += 1;
+                }
+                sb += 1;
+            }
+        }
+        case WeightKind.GGUF_IQ4_NL: {
+            let nb: u64 = cols >> 5;
+            let row_p: *const u8 = ptr_add(mat.data, row * nb * 18);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var g: u64 = 0;
+            while g < nb {
+                let blk: *const u8 = ptr_add(row_p, g * 18);
+                let sc: f32x16 = splat(f32x16, cast(*cast(blk, *const f16), f32));
+                let bv: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 2)), i32x16);
+                let xb: u64 = g << 5;
+                store_unaligned(ptr_add(dst, xb),      iq4nl_lookup16(bv & mask15) * sc);
+                store_unaligned(ptr_add(dst, xb + 16), iq4nl_lookup16(bv >> sh4) * sc);
+                g += 1;
+            }
+        }
+        case WeightKind.GGUF_IQ4_XS: {
+            let nsb: u64 = cols >> 8;
+            let row_p: *const u8 = ptr_add(mat.data, row * nsb * 136);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var sb: u64 = 0;
+            while sb < nsb {
+                let blk: *const u8 = ptr_add(row_p, sb * 136);
+                let d: f32 = cast(*cast(blk, *const f16), f32);
+                let sh_bits: u32 = cast(*cast(ptr_add(blk, 2), *const u16), u32);
+                let sl_p: *const u8 = ptr_add(blk, 4);
+                let qs_p: *const u8 = ptr_add(blk, 8);
+                let xb0: u64 = sb << 8;
+                var ib: u64 = 0;
+                while ib < 8 {
+                    let lo4: u32 = (cast(sl_p[ib >> 1], u32) >> cast((ib & 1) << 2, u32)) & 15;
+                    let hi2: u32 = (sh_bits >> cast(ib << 1, u32)) & 3;
+                    let ls: i32 = cast(lo4 | (hi2 << 4), i32) - 32;
+                    let dl: f32x16 = splat(f32x16, d * cast(ls, f32));
+                    let bv: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, ib << 4)), i32x16);
+                    let ob: u64 = xb0 + (ib << 5);
+                    store_unaligned(ptr_add(dst, ob),      iq4nl_lookup16(bv & mask15) * dl);
+                    store_unaligned(ptr_add(dst, ob + 16), iq4nl_lookup16(bv >> sh4) * dl);
+                    ib += 1;
                 }
                 sb += 1;
             }
@@ -619,6 +676,27 @@ fn dequant_sb256_to_bf16(kind: WeightKind, row_base: *const u8, sb: u64, dst: *b
                 store_unaligned(ptr_add(dst, ob + 0),  cast(cast(q0, f32x16) * sc, bf16x16));
                 store_unaligned(ptr_add(dst, ob + 16), cast(cast(q1, f32x16) * sc, bf16x16));
                 g += 1;
+            }
+        }
+        case WeightKind.GGUF_IQ4_XS: {
+            let blk: *const u8 = ptr_add(row_base, sb * 136);
+            let d: f32 = cast(*cast(blk, *const f16), f32);
+            let sh_bits: u32 = cast(*cast(ptr_add(blk, 2), *const u16), u32);
+            let sl_p: *const u8 = ptr_add(blk, 4);
+            let qs_p: *const u8 = ptr_add(blk, 8);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var ib: u64 = 0;
+            while ib < 8 {
+                let lo4: u32 = (cast(sl_p[ib >> 1], u32) >> cast((ib & 1) << 2, u32)) & 15;
+                let hi2: u32 = (sh_bits >> cast(ib << 1, u32)) & 3;
+                let ls: i32 = cast(lo4 | (hi2 << 4), i32) - 32;
+                let dl: f32x16 = splat(f32x16, d * cast(ls, f32));
+                let bv: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, ib << 4)), i32x16);
+                let ob: u64 = ib << 5;
+                store_unaligned(ptr_add(dst, ob + 0),  cast(iq4nl_lookup16(bv & mask15) * dl, bf16x16));
+                store_unaligned(ptr_add(dst, ob + 16), cast(iq4nl_lookup16(bv >> sh4) * dl, bf16x16));
+                ib += 1;
             }
         }
         default: {}

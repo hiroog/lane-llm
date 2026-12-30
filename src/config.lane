@@ -17,6 +17,8 @@ enum WeightKind: u8 {
     GGUF_Q4_K = 7,  // Standard llama.cpp Q4_K super-block (144B / 256 weights = 4.5 bpw)
     GGUF_Q5_K = 8,  // Standard llama.cpp Q5_K super-block (176B / 256 weights = 5.5 bpw)
     GGUF_Q6_K = 9,  // Standard llama.cpp Q6_K super-block (210B / 256 weights = 6.5625 bpw)
+    GGUF_IQ4_NL = 10, // Standard llama.cpp IQ4_NL block (18B / 32 weights = 4.5 bpw, non-linear LUT)
+    GGUF_IQ4_XS = 11, // Standard llama.cpp IQ4_XS super-block (136B / 256 weights = 4.25 bpw, non-linear LUT)
 }
 
 enum ArchKind: u8 {
@@ -25,6 +27,7 @@ enum ArchKind: u8 {
     Llama = 2,
     Qwen35 = 3,
     Qwen35Moe = 4,
+    Qwen4Exp = 5,
 }
 
 struct WeightMat {
@@ -76,6 +79,20 @@ struct ModelConfig {
     expert_ffn_dim: u64,  // e.g. 512
     shared_ffn_dim: u64,  // e.g. 512
     nextn_layers: u64,    // MTP layers appended at end of GGUF (excluded from backbone)
+    // Qwen4 (`qwen4exp`) Hyper-Connections + N-gram PLE + Sigmoid DeltaNet gate
+    hc_mult: u64,         // 4 parallel residual streams (0 = standard single residual)
+    hc_low_rank: u64,     // 256
+    ssm_sigmoid_gate: bool, // true for Qwen4 GDN (sigmoid), false for Qwen3.5 (silu)
+    ple_layer: i64,       // layer index carrying PLE (-1 if none, 1 for Qwen4)
+    ple_ngram_size: u64,  // 3
+    ple_heads_per_ngram: u64, // 8
+    ple_n_heads: u64,     // 16
+    ple_head_dim: u64,    // 128
+    ple_conv_kernel: u64, // 4
+    ple_eos_token_id: u32,// 248044
+    ple_multipliers: [u64; 8],
+    ple_head_offsets: [u64; 32],
+    ple_head_vocab_sizes: [u64; 32],
     bos_token_id: u32,
     eos_token_id: u32,
     eos_token_id2: u32,
@@ -97,6 +114,10 @@ struct LayerWeights {
     wv: WeightMat,
     wo: WeightMat,
     // Gated DeltaNet SSM weights (when is_ssm == true)
+    ssm_fused_qkv_gate: bool, // Qwen4 fused [qkv | z] matrix
+    ssm_fused_ba: bool,       // Qwen4 fused [beta | alpha] matrix
+    ssm_qkv_gate: WeightMat,  // [ssm_qkv_dim + ssm_d_inner, dim]
+    ssm_beta_alpha: WeightMat,// [2 * ssm_dt_rank, dim]
     ssm_qkv: WeightMat,    // [ssm_qkv_dim, dim]
     ssm_gate: WeightMat,   // [ssm_d_inner, dim]
     ssm_alpha: WeightMat,  // [ssm_dt_rank, dim]
@@ -106,6 +127,22 @@ struct LayerWeights {
     ssm_dt_bias: NormVec,  // [ssm_dt_rank] (F32)
     ssm_norm: NormVec,     // [ssm_head_v_dim] (F32)
     ssm_out: WeightMat,    // [dim, ssm_d_inner]
+    // Qwen4 Hyper-Connections (4-stream residual mixers, when has_hc == true)
+    has_hc: bool,
+    hc_attn_norm: NormVec,        // [hc_mult * dim]
+    hc_attn_down_inject: WeightMat, // [hc_low_rank + hc_mult, hc_mult * dim]
+    hc_attn_up: WeightMat,        // [hc_mult * dim, hc_low_rank]
+    hc_ffn_norm: NormVec,         // [hc_mult * dim]
+    hc_ffn_down_inject: WeightMat,// [hc_low_rank + hc_mult, hc_mult * dim]
+    hc_ffn_up: WeightMat,         // [hc_mult * dim, hc_low_rank]
+    // Qwen4 Per-Layer N-Gram Embedding (PLE, active on layer `ple_layer`)
+    has_ple: bool,
+    ple_key: WeightMat,           // [hc_mult * dim, dim]
+    ple_value: WeightMat,         // [dim, dim]
+    ple_norm_key: NormVec,        // [hc_mult * dim]
+    ple_norm_query: NormVec,      // [hc_mult * dim]
+    ple_norm_conv: NormVec,       // [hc_mult * dim]
+    ple_conv1d: NormVec,          // [hc_mult * dim * ple_conv_kernel] (F16)
     // Dense SwiGLU FFN weights (when is_moe == false)
     w_gate: WeightMat,
     w_up: WeightMat,
@@ -129,9 +166,16 @@ struct LayerWeights {
 struct ModelWeights {
     cfg: ModelConfig,
     mf: MappedFile,
+    extra_shards: [MappedFile; 7], // shards 2..8 for split GGUF files
+    n_extra_shards: u64,
     embed_tokens: WeightMat,
     lm_head: WeightMat,
     final_norm: NormVec,
+    // Qwen4 final Hyper-Connection head mixer (replaces final_norm) + PLE table
+    hc_head_norm: NormVec,
+    hc_head_down: WeightMat,
+    hc_head_up: WeightMat,
+    per_layer_tok_embd: WeightMat,
     layers: *LayerWeights, // dynamically allocated [cfg.n_layers]
     quant_slab: *u8,       // optional on-the-fly quantized slab (Q8_0_LANE or Q4_1_LANE)
     quant_slab_bytes: u64,
@@ -160,6 +204,7 @@ fn config_default_qwen3() -> ModelConfig {
     c.tie_embeddings = true;
     c.n_attn_layers = 28;
     c.n_ssm_layers = 0;
+    c.ple_layer = -1;
     c.bos_token_id = 151643;
     c.eos_token_id = 151645;
     c.eos_token_id2 = 151643;
@@ -293,5 +338,10 @@ fn config_load_json(path: *const u8) -> ModelConfig {
 fn model_weights_free(mw: *ModelWeights) -> void {
     if mw.quant_slab != null { free_aligned64(mw.quant_slab); mw.quant_slab = null; }
     if mw.layers != null { free_aligned64(cast(mw.layers, *u8)); mw.layers = null; }
+    var si: u64 = 0;
+    while si < mw.n_extra_shards {
+        unmap_file(&mw.extra_shards[si]);
+        si += 1;
+    }
     unmap_file(&mw.mf);
 }

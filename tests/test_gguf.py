@@ -22,7 +22,11 @@ GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q5_K = 13
 GGML_TYPE_Q6_K = 14
+GGML_TYPE_IQ4_NL = 20
+GGML_TYPE_IQ4_XS = 23
 GGML_TYPE_BF16 = 30
+
+KVALUES_IQ4NL = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
 
 
 def pack_str(s: str) -> bytes:
@@ -166,6 +170,38 @@ def make_quant_and_f32_pair(ggml_type: int, rows: int, cols: int, rng: random.Ra
                     vals[base + l + 32] = d * sc_h[is_i + 2] * q2
                     vals[base + l + 64] = d * sc_h[is_i + 4] * q3
                     vals[base + l + 96] = d * sc_h[is_i + 6] * q4
+            f_out.extend(struct.pack("<256f", *vals))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_IQ4_NL:
+        assert cols % 32 == 0
+        for _ in range(rows * (cols // 32)):
+            d = f16_rt(rng.uniform(0.0005, 0.003))
+            qs = bytes(rng.randrange(256) for _ in range(16))
+            q_out.extend(struct.pack("<e", d) + qs)
+            vals = [0.0] * 32
+            for l in range(16):
+                vals[l] = d * KVALUES_IQ4NL[qs[l] & 0x0F]
+                vals[l + 16] = d * KVALUES_IQ4NL[qs[l] >> 4]
+            f_out.extend(struct.pack("<32f", *vals))
+        return bytes(q_out), bytes(f_out)
+
+    if ggml_type == GGML_TYPE_IQ4_XS:
+        assert cols % 256 == 0
+        for _ in range(rows * (cols // 256)):
+            d = f16_rt(rng.uniform(0.0001, 0.0006))
+            scales_h = rng.randrange(65536)
+            scales_l = bytes(rng.randrange(256) for _ in range(4))
+            qs = bytes(rng.randrange(256) for _ in range(128))
+            q_out.extend(struct.pack("<eH", d, scales_h) + scales_l + qs)
+            vals = [0.0] * 256
+            for ib in range(8):
+                ls = ((scales_l[ib // 2] >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4)
+                dl = d * (ls - 32)
+                for l in range(16):
+                    b = qs[ib * 16 + l]
+                    vals[ib * 32 + l] = dl * KVALUES_IQ4NL[b & 0x0F]
+                    vals[ib * 32 + 16 + l] = dl * KVALUES_IQ4NL[b >> 4]
             f_out.extend(struct.pack("<256f", *vals))
         return bytes(q_out), bytes(f_out)
 
@@ -372,8 +408,9 @@ def main() -> None:
         test_quant_exact(exe, td, "Q5_K", GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K)
         test_quant_exact(exe, td, "Q6_K", GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K)
         test_quant_exact(exe, td, "Q4_K_M_mix", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
+        test_quant_exact(exe, td, "IQ4_XS_NL", GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0)
         test_gpt2_bpe(exe, td)
-    print("ALL GGUF K-QUANT & GPT-2 BPE TESTS PASSED!")
+    print("ALL GGUF K-QUANT, IQ4 & GPT-2 BPE TESTS PASSED!")
 
 
 if __name__ == "__main__":

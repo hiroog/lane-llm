@@ -1,44 +1,52 @@
-# lane-llm
+# lane-llm (v0.6)
 
-**100% Pure-Lane High-Performance Local LLM Inference Engine** — zero Python, zero C++, zero external ML dependencies, built in **23 ms** by the standalone self-hosted [`lanec`](../lane) compiler.
+**100% Pure-Lane High-Performance Local LLM Inference Engine** — zero Python runtime, zero C++, zero external ML dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](../lane) compiler in **1.5 seconds**.
 
-## Benchmarks (Ryzen 7 9700X, CPU Only — Qwen3-0.6B)
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU** at DDR5 memory-bandwidth saturation (~40–47 GB/s)!
 
-| Precision | Active Size | Init + On-the-Fly Quant | **128-tok Batch Prefill (tile=8)** | **128-tok Decode** | Eff. DDR5 BW |
-| :--- | ---: | :--- | ---: | ---: | ---: |
-| **`--bf16` (8T)** | 1,192 MB | `mmap` **15.6 ms** | **353.4 tok/s** (362 ms) | **39.5 tok/s** (25.3 ms/tok) | **47.1 GB/s** |
-| **`--q8` (8T)** | 633 MB | quant **169 ms** | **505.7 tok/s** (253 ms) | **71.8 tok/s** (13.9 ms/tok) | **45.4 GB/s** |
-| **`--q4` (12T)** | 372 MB | quant **114 ms** | **410.4 tok/s** (312 ms) | **108.9 tok/s** (9.18 ms/tok) | **40.6 GB/s** |
+## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
-## Goals & Architecture
+| Model | Architecture | Quant | Active Size | Init (`mmap`) | **128-tok Batch Prefill** | **128-tok Decode** | Eff. DDR5 BW |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3-0.6B** | Dense GQA | `Q4_1` (12T) | 372 MB | 114 ms | **410.4 tok/s** | **108.9 tok/s** | 40.6 GB/s |
+| **Qwen3-4B** | Dense GQA | `Q4_K_M` | 2,487 MB | 18 ms | — | **16.1 tok/s** | 40.1 GB/s |
+| **Qwen3-8B** | Dense GQA | `Q4_K_M` (12T) | 4,734 MB | 22 ms | **43.5 tok/s** | **8.5 tok/s** | 40.2 GB/s |
+| **Qwen3.5-0.8B** | Hybrid SSM+Attn | `Q4_K_M` | 510 MB | 11 ms | — | **81.4 tok/s** | 41.5 GB/s |
+| **Qwen3.5-2B** | Hybrid SSM+Attn | `Q4_K_M` | 1,210 MB | 14 ms | — | **29.8 tok/s** | 36.1 GB/s |
+| **Qwen3.5-4B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 2,608 MB | 18 ms | **96.4 tok/s** | **14.9 tok/s** | 38.9 GB/s |
+| **Qwen3.5-9B** | Hybrid SSM+Attn | `Q4_K_M` | 5,280 MB | 24 ms | — | **7.8 tok/s** | 41.2 GB/s |
+| **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **82.2 tok/s** | **15.4 tok/s** | 40.6 GB/s |
+| **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **54.7 ms** | **68.3 tok/s** | **13.4 tok/s** | **42.1 GB/s** |
 
-1. **Zero-Dependency Native Inference**: Compiles directly to a single native executable via `lanec` (~3 ms frontend).
-2. **Dynamic Model Config & Universal Format Support**:
-   - **Native GGUF v2/v3** zero-copy `mmap` loader (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K` + embedded BPE tokenizer!)
-   - **Native Safetensors + `config.json`** zero-copy `mmap` loader (any hidden size / layer count / GQA / vocab size — zero hardcoded dimensions!)
-3. **CPU-First Extreme Performance (AVX-512 / AVX2 Portable SIMD)**:
-   - **Batch Prefill GEMM** (`dot_bf16` / `vdpbf16ps` multi-token tiled matmul — turns prompt prefill from memory-bound to 4+ TFLOP/s compute-bound!)
-   - **Multi-Precision Decode GEMV**: `BF16` (`vdpbf16ps`), `Q8_0` (near-lossless 2× speedup), `Q4_0` / `Q4_1` (3×+ speedup)
-   - **Lock-Free Spin-Barrier Threading** (1 OS wakeup per token across all layers!)
-4. **Future-Proof Multi-Architecture Roadmap**:
-   - **v0.1**: Dynamic Transformer (`Qwen3`, `Qwen2.5`, `LLaMA-3`) + Batch Prefill GEMM + `Q4_1`/`Q8_0`/`BF16` + Native GGUF v3 + Multi-Turn UTF-8 Interactive Chat (`--chat`)
-   - **v0.2**: Full `Q4_K_M` / `Q6_K` GGUF super-block kernels + OpenAI-compatible HTTP server (`--serve`)
-   - **v0.3**: **Hybrid Linear-Attention + MoE (`Qwen3.5` / `Qwen4-35B-A3B`)**: Gated DeltaNet state-matrix recurrence + Sparse Top-K MoE + N-gram Engram RAM lookup + Multi-Token Prediction (MTP) speculative decode!
+## Architecture & Highlights
+
+1. **Zero-Copy Multi-Shard GGUF v2/v3 & Safetensors Loader**:
+   - Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, **`IQ4_NL`**, and **`IQ4_XS`** directly off `mmap` with automatic multi-shard discovery (`-00001-of-0000N.gguf` → maps all shards into a unified tensor table in ~55 ms).
+   - Built-in GPT-2 Byte-Level BPE tokenizer loaded directly from GGUF metadata (`tokens`, `merges`, `token_type`) with lossless Japanese/English UTF-8 console I/O.
+2. **Zen 5 AVX-512 / BF16 Turbo Kernels**:
+   - **Turbo Prefill (`vdpbf16ps`)**: On-the-fly super-block dequantization (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`) into L1-resident BF16 paired with 16/8/4/2-token `dot_bf16` super-kernels (`2.2–2.4×` faster prefill).
+   - **2-Row/4-Row Decode GEMV**: Saturates DDR5 memory bandwidth (`40–42 GB/s`) with `vpgatherdd`/`vgatherdps` `IQ4_NL`/`IQ4_XS` lookup, K-quant bit-unpacking, and zero-wakeup lock-free spin barriers.
+   - **Expert-Parallel Work-Stealing MoE Prefill**: Groups tokens by routed expert across 64-token tiles and dynamically steals experts across threads with atomic counters.
+3. **Full Multi-Generation Model Support**:
+   - **Dense Transformers**: `Qwen3`, `Qwen2.5`, `LLaMA-3` (GQA, QK-Norm, NeoX/interleaved RoPE).
+   - **Hybrid Linear-Attention (`Qwen3.5` / `Qwen3.6-35B-A3B`)**: 1-pass 8-register AVX-512 Gated DeltaNet SSM + Gated Partial-RoPE Attention + 256-Expert Top-8 Sparse MoE + Shared Expert.
+   - **Next-Gen `Qwen4-35B-A3B` (`qwen4exp`)**:
+     - **4-Lane Hyper-Connections (HC=4)** residual stream mixing before Attention/SSM, MoE, and output head.
+     - **Per-Layer N-Gram Embedding (PLE)** (`blk.1`): 16-head bigram/trigram XOR hash lookup into the 10.7 GB `IQ4_NL` shard-2 embedding table + grouped RMSNorm + signed-sqrt sigmoid gate + dilated causal depthwise Conv1d (`k=4, d=3`).
+     - **Fused `attn_qkv_gate` / `ssm_beta_alpha`** projections with Sigmoid DeltaNet output gating.
 
 ## Quick Start (Windows)
 
 ```powershell
-# Build with zero-Python standalone lanec
-.\build.cmd
+# Build with standalone zero-Python lanec (Zen 5 AVX-512 + BF16)
+.\bin\lanec.exe build src\main.lane --std-dir ..\lane\std --march znver5 -o bin\lane-llm.exe
 
-# Run Japanese prompt (Batch Prefill + Q4_1 / Q8_0 / BF16)
-.\bin\lane-llm.exe --model ..\lane\examples\qwen3\models --q4
-.\bin\lane-llm.exe --model ..\lane\examples\qwen3\models --q8
-.\bin\lane-llm.exe --model ..\lane\examples\qwen3\models --bf16
+# Interactive multi-turn UTF-8 Japanese/English chat on Qwen4-35B-A3B!
+.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --threads 12 --chat
 
-# Interactive multi-turn UTF-8 Japanese/English chat!
-.\bin\lane-llm.exe --model ..\lane\examples\qwen3\models --q4 --chat
+# Standardized 128-tok Prefill + 128-tok Decode benchmark
+.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --threads 12 --bench
 
-# Load a GGUF v3 model directly (single file, zero conversion!)
-.\bin\lane-llm.exe --gguf path\to\model.gguf --chat
+# Verify all quantization kernels (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS) & BPE tokenizer
+python tests\test_gguf.py
 ```

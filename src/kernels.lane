@@ -1736,6 +1736,76 @@ fn mat_batch_quant_vdpbf16(
         return;
     }
 
+    if bt == 5 {
+        let x0: *const bf16 = ptr_add(x_bf16, 0 * in_dim); let x1: *const bf16 = ptr_add(x_bf16, 1 * in_dim);
+        let x2: *const bf16 = ptr_add(x_bf16, 2 * in_dim); let x3: *const bf16 = ptr_add(x_bf16, 3 * in_dim);
+        let x4: *const bf16 = ptr_add(x_bf16, 4 * in_dim);
+        var r: u64 = r0;
+        while r + 2 <= r1 {
+            let row0: *const u8 = ptr_add(mat.data, (r + 0) * rb);
+            let row1: *const u8 = ptr_add(mat.data, (r + 1) * rb);
+            var a00: f32x16 = splat(f32x16, 0.0); var a01: f32x16 = splat(f32x16, 0.0);
+            var a02: f32x16 = splat(f32x16, 0.0); var a03: f32x16 = splat(f32x16, 0.0);
+            var a04: f32x16 = splat(f32x16, 0.0);
+            var a10: f32x16 = splat(f32x16, 0.0); var a11: f32x16 = splat(f32x16, 0.0);
+            var a12: f32x16 = splat(f32x16, 0.0); var a13: f32x16 = splat(f32x16, 0.0);
+            var a14: f32x16 = splat(f32x16, 0.0);
+            var sb: u64 = 0;
+            while sb < nsb {
+                dequant_sb256_to_bf16(mat.kind, row0, sb, &w_bf0[0]);
+                dequant_sb256_to_bf16(mat.kind, row1, sb, &w_bf1[0]);
+                let xb: u64 = sb << 8;
+                var k: u64 = 0;
+                while k < 256 {
+                    let wv0: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf0[0], k));
+                    let wv1: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf1[0], k));
+                    let ko: u64 = xb + k;
+                    let xv0: bf16x32 = load_aligned(bf16x32, ptr_add(x0, ko)); a00 = dot_bf16(a00, xv0, wv0); a10 = dot_bf16(a10, xv0, wv1);
+                    let xv1: bf16x32 = load_aligned(bf16x32, ptr_add(x1, ko)); a01 = dot_bf16(a01, xv1, wv0); a11 = dot_bf16(a11, xv1, wv1);
+                    let xv2: bf16x32 = load_aligned(bf16x32, ptr_add(x2, ko)); a02 = dot_bf16(a02, xv2, wv0); a12 = dot_bf16(a12, xv2, wv1);
+                    let xv3: bf16x32 = load_aligned(bf16x32, ptr_add(x3, ko)); a03 = dot_bf16(a03, xv3, wv0); a13 = dot_bf16(a13, xv3, wv1);
+                    let xv4: bf16x32 = load_aligned(bf16x32, ptr_add(x4, ko)); a04 = dot_bf16(a04, xv4, wv0); a14 = dot_bf16(a14, xv4, wv1);
+                    k += 32;
+                }
+                sb += 1;
+            }
+            out[0 * out_stride + r] = hsum(a00); out[0 * out_stride + r + 1] = hsum(a10);
+            out[1 * out_stride + r] = hsum(a01); out[1 * out_stride + r + 1] = hsum(a11);
+            out[2 * out_stride + r] = hsum(a02); out[2 * out_stride + r + 1] = hsum(a12);
+            out[3 * out_stride + r] = hsum(a03); out[3 * out_stride + r + 1] = hsum(a13);
+            out[4 * out_stride + r] = hsum(a04); out[4 * out_stride + r + 1] = hsum(a14);
+            r += 2;
+        }
+        while r < r1 {
+            let row0: *const u8 = ptr_add(mat.data, r * rb);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0);
+            var a2: f32x16 = splat(f32x16, 0.0); var a3: f32x16 = splat(f32x16, 0.0);
+            var a4: f32x16 = splat(f32x16, 0.0);
+            var sb: u64 = 0;
+            while sb < nsb {
+                dequant_sb256_to_bf16(mat.kind, row0, sb, &w_bf0[0]);
+                let xb: u64 = sb << 8;
+                var k: u64 = 0;
+                while k < 256 {
+                    let wv: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf0[0], k));
+                    let ko: u64 = xb + k;
+                    a0 = dot_bf16(a0, load_aligned(bf16x32, ptr_add(x0, ko)), wv);
+                    a1 = dot_bf16(a1, load_aligned(bf16x32, ptr_add(x1, ko)), wv);
+                    a2 = dot_bf16(a2, load_aligned(bf16x32, ptr_add(x2, ko)), wv);
+                    a3 = dot_bf16(a3, load_aligned(bf16x32, ptr_add(x3, ko)), wv);
+                    a4 = dot_bf16(a4, load_aligned(bf16x32, ptr_add(x4, ko)), wv);
+                    k += 32;
+                }
+                sb += 1;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1);
+            out[2 * out_stride + r] = hsum(a2); out[3 * out_stride + r] = hsum(a3);
+            out[4 * out_stride + r] = hsum(a4);
+            r += 1;
+        }
+        return;
+    }
+
     if bt == 4 {
         let x0: *const bf16 = ptr_add(x_bf16, 0 * in_dim); let x1: *const bf16 = ptr_add(x_bf16, 1 * in_dim);
         let x2: *const bf16 = ptr_add(x_bf16, 2 * in_dim); let x3: *const bf16 = ptr_add(x_bf16, 3 * in_dim);
@@ -1798,6 +1868,62 @@ fn mat_batch_quant_vdpbf16(
         return;
     }
 
+    if bt == 3 {
+        let x0: *const bf16 = ptr_add(x_bf16, 0 * in_dim);
+        let x1: *const bf16 = ptr_add(x_bf16, 1 * in_dim);
+        let x2: *const bf16 = ptr_add(x_bf16, 2 * in_dim);
+        var r: u64 = r0;
+        while r + 2 <= r1 {
+            let row0: *const u8 = ptr_add(mat.data, (r + 0) * rb);
+            let row1: *const u8 = ptr_add(mat.data, (r + 1) * rb);
+            var a00: f32x16 = splat(f32x16, 0.0); var a01: f32x16 = splat(f32x16, 0.0); var a02: f32x16 = splat(f32x16, 0.0);
+            var a10: f32x16 = splat(f32x16, 0.0); var a11: f32x16 = splat(f32x16, 0.0); var a12: f32x16 = splat(f32x16, 0.0);
+            var sb: u64 = 0;
+            while sb < nsb {
+                dequant_sb256_to_bf16(mat.kind, row0, sb, &w_bf0[0]);
+                dequant_sb256_to_bf16(mat.kind, row1, sb, &w_bf1[0]);
+                let xb: u64 = sb << 8;
+                var k: u64 = 0;
+                while k < 256 {
+                    let wv0: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf0[0], k));
+                    let wv1: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf1[0], k));
+                    let ko: u64 = xb + k;
+                    let xv0: bf16x32 = load_aligned(bf16x32, ptr_add(x0, ko)); a00 = dot_bf16(a00, xv0, wv0); a10 = dot_bf16(a10, xv0, wv1);
+                    let xv1: bf16x32 = load_aligned(bf16x32, ptr_add(x1, ko)); a01 = dot_bf16(a01, xv1, wv0); a11 = dot_bf16(a11, xv1, wv1);
+                    let xv2: bf16x32 = load_aligned(bf16x32, ptr_add(x2, ko)); a02 = dot_bf16(a02, xv2, wv0); a12 = dot_bf16(a12, xv2, wv1);
+                    k += 32;
+                }
+                sb += 1;
+            }
+            out[0 * out_stride + r] = hsum(a00); out[0 * out_stride + r + 1] = hsum(a10);
+            out[1 * out_stride + r] = hsum(a01); out[1 * out_stride + r + 1] = hsum(a11);
+            out[2 * out_stride + r] = hsum(a02); out[2 * out_stride + r + 1] = hsum(a12);
+            r += 2;
+        }
+        while r < r1 {
+            let row0: *const u8 = ptr_add(mat.data, r * rb);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0); var a2: f32x16 = splat(f32x16, 0.0);
+            var sb: u64 = 0;
+            while sb < nsb {
+                dequant_sb256_to_bf16(mat.kind, row0, sb, &w_bf0[0]);
+                let xb: u64 = sb << 8;
+                var k: u64 = 0;
+                while k < 256 {
+                    let wv: bf16x32 = load_unaligned(bf16x32, ptr_add(&w_bf0[0], k));
+                    let ko: u64 = xb + k;
+                    a0 = dot_bf16(a0, load_aligned(bf16x32, ptr_add(x0, ko)), wv);
+                    a1 = dot_bf16(a1, load_aligned(bf16x32, ptr_add(x1, ko)), wv);
+                    a2 = dot_bf16(a2, load_aligned(bf16x32, ptr_add(x2, ko)), wv);
+                    k += 32;
+                }
+                sb += 1;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1); out[2 * out_stride + r] = hsum(a2);
+            r += 1;
+        }
+        return;
+    }
+
     // bt == 2
     let x0: *const bf16 = ptr_add(x_bf16, 0 * in_dim); let x1: *const bf16 = ptr_add(x_bf16, 1 * in_dim);
     var r: u64 = r0;
@@ -1848,6 +1974,134 @@ fn mat_batch_quant_vdpbf16(
     }
 }
 
+// Exact F32 AVX-512 Batch GEMM for F16 weights (reads F16 weights ONCE for 8/5/4/3/2 tokens with ZERO BF16 precision loss!)
+@inline(never)
+@hot
+@fastmath
+fn mat_batch_f16_rows(
+    w_base: *const f16, x: *const f32, out: *f32,
+    bt: u64, in_dim: u64, out_stride: u64, r0: u64, r1: u64,
+) -> void {
+    if bt == 8 {
+        let x0: *const f32 = ptr_add(x, 0 * in_dim); let x1: *const f32 = ptr_add(x, 1 * in_dim);
+        let x2: *const f32 = ptr_add(x, 2 * in_dim); let x3: *const f32 = ptr_add(x, 3 * in_dim);
+        let x4: *const f32 = ptr_add(x, 4 * in_dim); let x5: *const f32 = ptr_add(x, 5 * in_dim);
+        let x6: *const f32 = ptr_add(x, 6 * in_dim); let x7: *const f32 = ptr_add(x, 7 * in_dim);
+        var r: u64 = r0;
+        while r < r1 {
+            let wp: *const f16 = ptr_add(w_base, r * in_dim);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0);
+            var a2: f32x16 = splat(f32x16, 0.0); var a3: f32x16 = splat(f32x16, 0.0);
+            var a4: f32x16 = splat(f32x16, 0.0); var a5: f32x16 = splat(f32x16, 0.0);
+            var a6: f32x16 = splat(f32x16, 0.0); var a7: f32x16 = splat(f32x16, 0.0);
+            var k: u64 = 0;
+            while k < in_dim {
+                let wv: f32x16 = cast(load_unaligned(f16x16, ptr_add(wp, k)), f32x16);
+                a0 = fma(wv, load_aligned(f32x16, ptr_add(x0, k)), a0);
+                a1 = fma(wv, load_aligned(f32x16, ptr_add(x1, k)), a1);
+                a2 = fma(wv, load_aligned(f32x16, ptr_add(x2, k)), a2);
+                a3 = fma(wv, load_aligned(f32x16, ptr_add(x3, k)), a3);
+                a4 = fma(wv, load_aligned(f32x16, ptr_add(x4, k)), a4);
+                a5 = fma(wv, load_aligned(f32x16, ptr_add(x5, k)), a5);
+                a6 = fma(wv, load_aligned(f32x16, ptr_add(x6, k)), a6);
+                a7 = fma(wv, load_aligned(f32x16, ptr_add(x7, k)), a7);
+                k += 16;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1);
+            out[2 * out_stride + r] = hsum(a2); out[3 * out_stride + r] = hsum(a3);
+            out[4 * out_stride + r] = hsum(a4); out[5 * out_stride + r] = hsum(a5);
+            out[6 * out_stride + r] = hsum(a6); out[7 * out_stride + r] = hsum(a7);
+            r += 1;
+        }
+        return;
+    }
+    if bt == 5 {
+        let x0: *const f32 = ptr_add(x, 0 * in_dim); let x1: *const f32 = ptr_add(x, 1 * in_dim);
+        let x2: *const f32 = ptr_add(x, 2 * in_dim); let x3: *const f32 = ptr_add(x, 3 * in_dim);
+        let x4: *const f32 = ptr_add(x, 4 * in_dim);
+        var r: u64 = r0;
+        while r < r1 {
+            let wp: *const f16 = ptr_add(w_base, r * in_dim);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0);
+            var a2: f32x16 = splat(f32x16, 0.0); var a3: f32x16 = splat(f32x16, 0.0);
+            var a4: f32x16 = splat(f32x16, 0.0);
+            var k: u64 = 0;
+            while k < in_dim {
+                let wv: f32x16 = cast(load_unaligned(f16x16, ptr_add(wp, k)), f32x16);
+                a0 = fma(wv, load_aligned(f32x16, ptr_add(x0, k)), a0);
+                a1 = fma(wv, load_aligned(f32x16, ptr_add(x1, k)), a1);
+                a2 = fma(wv, load_aligned(f32x16, ptr_add(x2, k)), a2);
+                a3 = fma(wv, load_aligned(f32x16, ptr_add(x3, k)), a3);
+                a4 = fma(wv, load_aligned(f32x16, ptr_add(x4, k)), a4);
+                k += 16;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1);
+            out[2 * out_stride + r] = hsum(a2); out[3 * out_stride + r] = hsum(a3);
+            out[4 * out_stride + r] = hsum(a4);
+            r += 1;
+        }
+        return;
+    }
+    if bt == 4 {
+        let x0: *const f32 = ptr_add(x, 0 * in_dim); let x1: *const f32 = ptr_add(x, 1 * in_dim);
+        let x2: *const f32 = ptr_add(x, 2 * in_dim); let x3: *const f32 = ptr_add(x, 3 * in_dim);
+        var r: u64 = r0;
+        while r < r1 {
+            let wp: *const f16 = ptr_add(w_base, r * in_dim);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0);
+            var a2: f32x16 = splat(f32x16, 0.0); var a3: f32x16 = splat(f32x16, 0.0);
+            var k: u64 = 0;
+            while k < in_dim {
+                let wv: f32x16 = cast(load_unaligned(f16x16, ptr_add(wp, k)), f32x16);
+                a0 = fma(wv, load_aligned(f32x16, ptr_add(x0, k)), a0);
+                a1 = fma(wv, load_aligned(f32x16, ptr_add(x1, k)), a1);
+                a2 = fma(wv, load_aligned(f32x16, ptr_add(x2, k)), a2);
+                a3 = fma(wv, load_aligned(f32x16, ptr_add(x3, k)), a3);
+                k += 16;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1);
+            out[2 * out_stride + r] = hsum(a2); out[3 * out_stride + r] = hsum(a3);
+            r += 1;
+        }
+        return;
+    }
+    if bt == 3 {
+        let x0: *const f32 = ptr_add(x, 0 * in_dim); let x1: *const f32 = ptr_add(x, 1 * in_dim);
+        let x2: *const f32 = ptr_add(x, 2 * in_dim);
+        var r: u64 = r0;
+        while r < r1 {
+            let wp: *const f16 = ptr_add(w_base, r * in_dim);
+            var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0); var a2: f32x16 = splat(f32x16, 0.0);
+            var k: u64 = 0;
+            while k < in_dim {
+                let wv: f32x16 = cast(load_unaligned(f16x16, ptr_add(wp, k)), f32x16);
+                a0 = fma(wv, load_aligned(f32x16, ptr_add(x0, k)), a0);
+                a1 = fma(wv, load_aligned(f32x16, ptr_add(x1, k)), a1);
+                a2 = fma(wv, load_aligned(f32x16, ptr_add(x2, k)), a2);
+                k += 16;
+            }
+            out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1); out[2 * out_stride + r] = hsum(a2);
+            r += 1;
+        }
+        return;
+    }
+    let x0: *const f32 = ptr_add(x, 0 * in_dim); let x1: *const f32 = ptr_add(x, 1 * in_dim);
+    var r: u64 = r0;
+    while r < r1 {
+        let wp: *const f16 = ptr_add(w_base, r * in_dim);
+        var a0: f32x16 = splat(f32x16, 0.0); var a1: f32x16 = splat(f32x16, 0.0);
+        var k: u64 = 0;
+        while k < in_dim {
+            let wv: f32x16 = cast(load_unaligned(f16x16, ptr_add(wp, k)), f32x16);
+            a0 = fma(wv, load_aligned(f32x16, ptr_add(x0, k)), a0);
+            a1 = fma(wv, load_aligned(f32x16, ptr_add(x1, k)), a1);
+            k += 16;
+        }
+        out[0 * out_stride + r] = hsum(a0); out[1 * out_stride + r] = hsum(a1);
+        r += 1;
+    }
+}
+
 // Unified Multi-Tile Batch Prefill dispatcher: uses multi-TFLOP/s `dot_bf16` (16/8/4/2 tiles!) for ALL GGUF quants!
 @inline(always)
 fn mat_batch_dispatch(
@@ -1871,9 +2125,17 @@ fn mat_batch_dispatch(
 
         switch mat.kind {
             case WeightKind.BF16: {
-                let st: u64 = select(rem >= 8, 8, 1);
-                mat_batch_bf16_rows(cast(mat.data, *const bf16), xb, op, st, mat.cols, out_stride, r0, r1);
-                done += st;
+                if rem >= 8 {
+                    mat_batch_bf16_rows(cast(mat.data, *const bf16), xb, op, 8, mat.cols, out_stride, r0, r1);
+                    done += 8;
+                } else if is_sb256 && rem >= 2 {
+                    let st: u64 = select(rem == 5, 5, select(rem >= 4, 4, select(rem == 3, 3, 2)));
+                    mat_batch_quant_vdpbf16(mat, xb, op, st, out_stride, r0, r1);
+                    done += st;
+                } else {
+                    matvec_dispatch(mat, xf, xb, xs, op, r0, r1);
+                    done += 1;
+                }
             }
             case WeightKind.Q4_1_LANE: {
                 let st: u64 = select(rem >= 8, 8, 1);
@@ -1885,9 +2147,19 @@ fn mat_batch_dispatch(
                 mat_batch_q8_lane_rows(mat.data, xf, xs, op, st, mat.cols, out_stride, r0, r1);
                 done += st;
             }
+            case WeightKind.F16: {
+                if rem >= 2 {
+                    let st: u64 = select(rem >= 8, 8, select(rem == 5, 5, select(rem >= 4, 4, select(rem == 3, 3, 2))));
+                    mat_batch_f16_rows(cast(mat.data, *const f16), xf, op, st, mat.cols, out_stride, r0, r1);
+                    done += st;
+                } else {
+                    matvec_dispatch(mat, xf, xb, xs, op, r0, r1);
+                    done += 1;
+                }
+            }
             case WeightKind.GGUF_Q8_0, WeightKind.GGUF_Q4_K, WeightKind.GGUF_Q5_K, WeightKind.GGUF_Q6_K, WeightKind.GGUF_IQ4_XS: {
                 if is_sb256 && rem >= 2 {
-                    let st: u64 = select(rem >= 16, 16, select(rem >= 8, 8, select(rem >= 4, 4, 2)));
+                    let st: u64 = select(rem >= 16, 16, select(rem >= 8, 8, select(rem == 5, 5, select(rem >= 4, 4, select(rem == 3, 3, 2)))));
                     mat_batch_quant_vdpbf16(mat, xb, op, st, out_stride, r0, r1);
                     done += st;
                 } else {

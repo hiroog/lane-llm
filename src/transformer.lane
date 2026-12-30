@@ -122,7 +122,10 @@ fn apply_qknorm_and_rope(
     }
 }
 
-// ==================== Dynamic RunState (Supports up to PREFILL_TILE = 8 tokens + Qwen3.5 SSM!) ====================
+const MTP_MAX_DRAFT: u64 = 4; // up to K=4 drafts (verify batch B <= 5)
+const MTP_TILE: u64 = 16;     // max tokens per MTP batch call (16 * 4 HC = 64 <= PREFILL_TILE)
+
+// ==================== Dynamic RunState (Supports up to PREFILL_TILE = 64 tokens + Qwen3.5/4 + MTP!) ====================
 
 struct RunState {
     x: *f32,          // [PREFILL_TILE, dim]
@@ -192,9 +195,11 @@ struct RunState {
     hc_res: *f32,         // [PREFILL_TILE, hc_mult * dim]
     hc_xn: *f32,          // [PREFILL_TILE, hc_mult * dim]
     hc_xn_bf16: *bf16,    // [PREFILL_TILE, hc_mult * dim]
+    hc_xn_sum: *f32,      // [PREFILL_TILE, (hc_mult * dim) / 32]
     hc_lo_inj: *f32,      // [PREFILL_TILE, hc_low_rank + hc_mult]
     hc_lo: *f32,          // [PREFILL_TILE, hc_low_rank]
     hc_lo_bf16: *bf16,    // [PREFILL_TILE, hc_low_rank]
+    hc_lo_sum: *f32,      // [PREFILL_TILE, hc_low_rank / 32]
     hc_gate: *f32,        // [PREFILL_TILE, hc_mult * dim]
     hc_inj: *f32,         // [PREFILL_TILE, hc_mult]
     ssm_qkv_gate_tmp: *f32, // [PREFILL_TILE, ssm_qkv_dim + ssm_d_inner]
@@ -209,9 +214,28 @@ struct RunState {
     ple_conv_bytes: u64,
     ple_prev_toks: [u32; 8],
     ple_eos_id: u32,
+    // MTP Speculative Decoding state + exact SSM/PLE rollback snapshots
+    mtp_enabled: bool,
+    mtp_h_dim: u64,          // hc_mult * dim (Qwen4) or dim (Qwen3.6)
+    mtp_k_cache: *f32,       // [max_seq * kv_dim]
+    mtp_v_cache: *f32,       // [max_seq * kv_dim]
+    mtp_h_prefill: *f32,     // [max_seq * mtp_h_dim]
+    mtp_verify_h: *f32,      // [(MTP_MAX_DRAFT + 1) * mtp_h_dim]
+    mtp_verify_logits: *f32, // [(MTP_MAX_DRAFT + 1) * vocab_size]
+    mtp_cur_h: *f32,         // [mtp_h_dim]
+    mtp_draft_h: *f32,       // [mtp_h_dim]
+    mtp_eh_f32: *f32,        // [PREFILL_TILE * (2 * dim)]
+    mtp_eh_bf16: *bf16,      // [PREFILL_TILE * (2 * dim)]
+    mtp_eh_sum: *f32,        // [PREFILL_TILE * (2 * dim / 32)]
+    mtp_e_tmp: *f32,         // [MTP_TILE * dim]
+    mtp_h_norm: *f32,        // [MTP_TILE * mtp_h_dim]
+    snap_ssm_h: *f32,        // [MTP_MAX_DRAFT * ssm_h_bytes / 4]
+    snap_ssm_conv: *f32,     // [MTP_MAX_DRAFT * ssm_conv_bytes / 4]
+    snap_ple_conv: *f32,     // [MTP_MAX_DRAFT * ple_conv_bytes / 4]
+    snap_ple_toks: [u32; 16],// [MTP_MAX_DRAFT * 2]
 }
 
-fn run_state_create(c: *const ModelConfig, nt: u64) -> RunState {
+fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool) -> RunState {
     var s: RunState;
     mem_zero(cast(&s, *u8), sizeof(RunState));
     s.max_threads = max(nt, 1);
@@ -301,9 +325,11 @@ fn run_state_create(c: *const ModelConfig, nt: u64) -> RunState {
         s.hc_res     = cast(alloc_aligned64(PREFILL_TILE * hc_dim * 4), *f32);
         s.hc_xn      = cast(alloc_aligned64(PREFILL_TILE * hc_dim * 4), *f32);
         s.hc_xn_bf16 = cast(alloc_aligned64(PREFILL_TILE * hc_dim * 2), *bf16);
+        s.hc_xn_sum  = cast(alloc_aligned64(PREFILL_TILE * max(hc_dim >> 5, 4) * 4), *f32);
         s.hc_lo_inj  = cast(alloc_aligned64(PREFILL_TILE * (c.hc_low_rank + c.hc_mult) * 4), *f32);
         s.hc_lo      = cast(alloc_aligned64(PREFILL_TILE * c.hc_low_rank * 4), *f32);
         s.hc_lo_bf16 = cast(alloc_aligned64(PREFILL_TILE * c.hc_low_rank * 2), *bf16);
+        s.hc_lo_sum  = cast(alloc_aligned64(PREFILL_TILE * max(c.hc_low_rank >> 5, 4) * 4), *f32);
         s.hc_gate    = cast(alloc_aligned64(PREFILL_TILE * hc_dim * 4), *f32);
         s.hc_inj     = cast(alloc_aligned64(PREFILL_TILE * max(c.hc_mult, 16) * 4), *f32);
         if c.n_ssm_layers > 0 {
@@ -326,6 +352,32 @@ fn run_state_create(c: *const ModelConfig, nt: u64) -> RunState {
         s.ple_eos_id = c.ple_eos_token_id;
         var pi: u64 = 0;
         while pi < 8 { s.ple_prev_toks[pi] = c.ple_eos_token_id; pi += 1; }
+    }
+
+    if enable_mtp {
+        s.mtp_enabled = true;
+        let hc_m: u64 = select(c.hc_mult > 1, c.hc_mult, 1);
+        s.mtp_h_dim         = hc_m * c.dim;
+        s.mtp_k_cache       = cast(alloc_aligned64(c.max_seq * c.kv_dim * 4), *f32);
+        s.mtp_v_cache       = cast(alloc_aligned64(c.max_seq * c.kv_dim * 4), *f32);
+        s.mtp_h_prefill     = cast(alloc_aligned64(c.max_seq * s.mtp_h_dim * 4), *f32);
+        s.mtp_verify_h      = cast(alloc_aligned64((MTP_MAX_DRAFT + 1) * s.mtp_h_dim * 4), *f32);
+        s.mtp_verify_logits = cast(alloc_aligned64((MTP_MAX_DRAFT + 1) * c.vocab_size * 4), *f32);
+        s.mtp_cur_h         = cast(alloc_aligned64(s.mtp_h_dim * 4), *f32);
+        s.mtp_draft_h       = cast(alloc_aligned64(s.mtp_h_dim * 4), *f32);
+        let eh_rows: u64 = MTP_TILE * hc_m;
+        s.mtp_eh_f32        = cast(alloc_aligned64(eh_rows * (c.dim * 2) * 4), *f32);
+        s.mtp_eh_bf16       = cast(alloc_aligned64(eh_rows * (c.dim * 2) * 2), *bf16);
+        s.mtp_eh_sum        = cast(alloc_aligned64(eh_rows * max((c.dim * 2) >> 5, 4) * 4), *f32);
+        s.mtp_e_tmp         = cast(alloc_aligned64(MTP_TILE * c.dim * 4), *f32);
+        s.mtp_h_norm        = cast(alloc_aligned64(MTP_TILE * s.mtp_h_dim * 4), *f32);
+        if s.ssm_h_bytes > 0 {
+            s.snap_ssm_h    = cast(alloc_aligned64(MTP_MAX_DRAFT * s.ssm_h_bytes), *f32);
+            s.snap_ssm_conv = cast(alloc_aligned64(MTP_MAX_DRAFT * s.ssm_conv_bytes), *f32);
+        }
+        if s.ple_conv_bytes > 0 {
+            s.snap_ple_conv = cast(alloc_aligned64(MTP_MAX_DRAFT * s.ple_conv_bytes), *f32);
+        }
     }
 
     // Precompute RoPE cos/sin table for any rope_dim & rope_theta
@@ -427,9 +479,11 @@ fn run_state_free(s: *RunState) -> void {
     if s.hc_res != null { free_aligned64(cast(s.hc_res, *u8)); }
     if s.hc_xn != null { free_aligned64(cast(s.hc_xn, *u8)); }
     if s.hc_xn_bf16 != null { free_aligned64(cast(s.hc_xn_bf16, *u8)); }
+    if s.hc_xn_sum != null { free_aligned64(cast(s.hc_xn_sum, *u8)); }
     if s.hc_lo_inj != null { free_aligned64(cast(s.hc_lo_inj, *u8)); }
     if s.hc_lo != null { free_aligned64(cast(s.hc_lo, *u8)); }
     if s.hc_lo_bf16 != null { free_aligned64(cast(s.hc_lo_bf16, *u8)); }
+    if s.hc_lo_sum != null { free_aligned64(cast(s.hc_lo_sum, *u8)); }
     if s.hc_gate != null { free_aligned64(cast(s.hc_gate, *u8)); }
     if s.hc_inj != null { free_aligned64(cast(s.hc_inj, *u8)); }
     if s.ssm_qkv_gate_tmp != null { free_aligned64(cast(s.ssm_qkv_gate_tmp, *u8)); }
@@ -441,6 +495,21 @@ fn run_state_free(s: *RunState) -> void {
     if s.ple_gated != null { free_aligned64(cast(s.ple_gated, *u8)); }
     if s.ple_normed != null { free_aligned64(cast(s.ple_normed, *u8)); }
     if s.ple_conv_state != null { free_aligned64(cast(s.ple_conv_state, *u8)); }
+    if s.mtp_k_cache != null { free_aligned64(cast(s.mtp_k_cache, *u8)); }
+    if s.mtp_v_cache != null { free_aligned64(cast(s.mtp_v_cache, *u8)); }
+    if s.mtp_h_prefill != null { free_aligned64(cast(s.mtp_h_prefill, *u8)); }
+    if s.mtp_verify_h != null { free_aligned64(cast(s.mtp_verify_h, *u8)); }
+    if s.mtp_verify_logits != null { free_aligned64(cast(s.mtp_verify_logits, *u8)); }
+    if s.mtp_cur_h != null { free_aligned64(cast(s.mtp_cur_h, *u8)); }
+    if s.mtp_draft_h != null { free_aligned64(cast(s.mtp_draft_h, *u8)); }
+    if s.mtp_eh_f32 != null { free_aligned64(cast(s.mtp_eh_f32, *u8)); }
+    if s.mtp_eh_bf16 != null { free_aligned64(cast(s.mtp_eh_bf16, *u8)); }
+    if s.mtp_eh_sum != null { free_aligned64(cast(s.mtp_eh_sum, *u8)); }
+    if s.mtp_e_tmp != null { free_aligned64(cast(s.mtp_e_tmp, *u8)); }
+    if s.mtp_h_norm != null { free_aligned64(cast(s.mtp_h_norm, *u8)); }
+    if s.snap_ssm_h != null { free_aligned64(cast(s.snap_ssm_h, *u8)); }
+    if s.snap_ssm_conv != null { free_aligned64(cast(s.snap_ssm_conv, *u8)); }
+    if s.snap_ple_conv != null { free_aligned64(cast(s.snap_ple_conv, *u8)); }
 }
 
 // ==================== AVX-512 Fused Single-Pass Gated DeltaNet Head Kernel ====================
@@ -597,6 +666,13 @@ fn hc_mix_parallel(
     let dim_g: u64 = c.dim >> 5;
     let down_rows: u64 = w_down.rows;
 
+    let hc_dim_g: u64 = hc_dim >> 5;
+    let hc_lr_g: u64 = hc_lr >> 5;
+    let dn_bf16: bool = (bt >= 2 || w_down.kind == WeightKind.BF16);
+    let dn_sum: bool = kind_needs_x_sum(w_down.kind);
+    let up_bf16: bool = (bt >= 2 || w_up.kind == WeightKind.BF16);
+    let up_sum: bool = kind_needs_x_sum(w_up.kind);
+
     // 1. Grouped RMSNorm per stream [bt * hc]
     let st_tot: u64 = bt * hc;
     var si: u64 = wid;
@@ -605,7 +681,8 @@ fn hc_mix_parallel(
         let sc: u64 = si - bi * hc;
         let off: u64 = bi * hc_dim + sc * c.dim;
         rmsnorm_stream(ptr_add(src_hc, off), w_norm, sc * c.dim, ptr_add(s.hc_xn, off), c.dim, c.rms_eps);
-        if bt >= 2 { f32_to_bf16_vec(ptr_add(s.hc_xn, off), ptr_add(s.hc_xn_bf16, off), c.dim); }
+        if dn_bf16 { f32_to_bf16_vec(ptr_add(s.hc_xn, off), ptr_add(s.hc_xn_bf16, off), c.dim); }
+        if dn_sum  { prepare_x_sums(ptr_add(s.hc_xn, off), ptr_add(s.hc_xn_sum, bi * hc_dim_g + sc * dim_g), c.dim); }
         si += nt;
     }
     spin_barrier_wait(bar, nt, my_ep);
@@ -614,7 +691,7 @@ fn hc_mix_parallel(
     let dr0: u64 = (down_rows * wid) / nt;
     let dr1: u64 = (down_rows * (wid + 1)) / nt;
     if dr0 < dr1 {
-        mat_batch_dispatch(w_down, s.hc_xn, s.hc_xn_bf16, s.x_sum, s.hc_lo_inj, bt, down_rows, dr0, dr1);
+        mat_batch_dispatch(w_down, s.hc_xn, s.hc_xn_bf16, s.hc_xn_sum, s.hc_lo_inj, bt, down_rows, dr0, dr1);
     }
     spin_barrier_wait(bar, nt, my_ep);
 
@@ -628,7 +705,8 @@ fn hc_mix_parallel(
             dst_lo[j] = safe_silu(src_li[j] * inv_hc);
             j += 1;
         }
-        if bt >= 2 { f32_to_bf16_vec(dst_lo, ptr_add(s.hc_lo_bf16, b * hc_lr), hc_lr); }
+        if up_bf16 { f32_to_bf16_vec(dst_lo, ptr_add(s.hc_lo_bf16, b * hc_lr), hc_lr); }
+        if up_sum  { prepare_x_sums(dst_lo, ptr_add(s.hc_lo_sum, b * hc_lr_g), hc_lr); }
         if has_inject {
             let dst_inj: *f32 = ptr_add(s.hc_inj, b * hc);
             var ci: u64 = 0;
@@ -642,7 +720,7 @@ fn hc_mix_parallel(
     let ur0: u64 = (((hc_dim >> 2) * wid) / nt) << 2;
     let ur1: u64 = (((hc_dim >> 2) * (wid + 1)) / nt) << 2;
     if ur0 < ur1 {
-        mat_batch_dispatch(w_up, s.hc_lo, s.hc_lo_bf16, s.x_sum, s.hc_gate, bt, hc_dim, ur0, ur1);
+        mat_batch_dispatch(w_up, s.hc_lo, s.hc_lo_bf16, s.hc_lo_sum, s.hc_gate, bt, hc_dim, ur0, ur1);
     }
     spin_barrier_wait(bar, nt, my_ep);
 
@@ -700,6 +778,7 @@ fn hc_combine_slice(
 @fastmath
 fn attn_head_causal(
     c: *const ModelConfig, s: *RunState,
+    kc_base: *const f32, vc_base: *const f32,
     layer: u64, b_idx: u64, pos: u64, h: u64,
 ) -> void {
     let gqa_div: u64 = c.n_heads / c.n_kv_heads;
@@ -713,7 +792,7 @@ fn attn_head_causal(
     var max_s: f32 = -1e30;
     var t: u64 = 0;
     while t <= pos {
-        let kh: *const f32 = ptr_add(s.k_cache, layer_off + t * c.kv_dim + kv_h * hd);
+        let kh: *const f32 = ptr_add(kc_base, layer_off + t * c.kv_dim + kv_h * hd);
         var acc: f32x16 = splat(f32x16, 0.0);
         var d: u64 = 0;
         while d < hd {
@@ -743,7 +822,7 @@ fn attn_head_causal(
     t = 0;
     while t <= pos {
         let wv: f32x16 = splat(f32x16, sc[t] * inv_sum);
-        let vh: *const f32 = ptr_add(s.v_cache, layer_off + t * c.kv_dim + kv_h * hd);
+        let vh: *const f32 = ptr_add(vc_base, layer_off + t * c.kv_dim + kv_h * hd);
         d = 0;
         while d < hd {
             let cur: f32x16 = load_unaligned(f32x16, ptr_add(dst, d));
@@ -784,6 +863,11 @@ struct ForwardBatchCtx {
     bt: u64,
     pos0: u64,
     compute_logits: bool,
+    is_mtp: bool,           // true = run MTP draft head (blk.40) using mtp_k/v_cache
+    h_in: *const f32,       // [bt, mtp_h_dim] input hidden state when is_mtp == true
+    save_h_dst: *f32,       // optional [bt, mtp_h_dim] output pre-head residual
+    all_logits_dst: *f32,   // optional [bt, vocab_size] logits for ALL bt tokens (MTP verify!)
+    snap_mode: bool,        // true = save per-token SSM/PLE snapshots [0..bt-2] for rollback
 }
 
 @hot
@@ -804,55 +888,100 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     let ssm_g: u64 = c.ssm_d_inner >> 5;
     var my_ep: u64 = 0;
 
-    // 1. Load embeddings for batch tokens [0..bt) (+ HC wide-residual init + PLE N-gram gather!)
+    // 1. Load embeddings for batch tokens [0..bt) (OR MTP enorm(e) + hnorm(h) -> eh_proj!)
     let has_hc_global: bool = (c.hc_mult > 1);
-    let hc_dim: u64 = c.hc_mult * c.dim;
+    let hc_m: u64 = select(has_hc_global, c.hc_mult, 1);
+    let hc_dim: u64 = hc_m * c.dim;
+    let dim_r0_init: u64 = (((c.dim >> 2) * wid) / nt) << 2;
+    let dim_r1_init: u64 = (((c.dim >> 2) * (wid + 1)) / nt) << 2;
     var b: u64 = wid;
-    while b < bt {
-        let tok_id: u64 = cast(ctx.tokens[b], u64);
-        let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-        dequant_row_to_f32(&mw.embed_tokens, tok_id, dst_x);
-        if has_hc_global {
+    if ctx.is_mtp {
+        let eh_in_dim: u64 = c.dim * 2;
+        let eh_in_g: u64 = eh_in_dim >> 5;
+        let eh_rows: u64 = bt * hc_m;
+        let eh_bf16: bool = (eh_rows >= 2 || mw.mtp.eh_proj.kind == WeightKind.BF16);
+        let eh_sum: bool  = kind_needs_x_sum(mw.mtp.eh_proj.kind);
+        while b < bt {
+            let tok_id: u64 = cast(ctx.tokens[b], u64);
+            let e_buf: *f32 = ptr_add(s.mtp_e_tmp, b * c.dim);
+            dequant_row_to_f32(&mw.embed_tokens, tok_id, e_buf);
+            rmsnorm_stream(e_buf, &mw.mtp.enorm, 0, e_buf, c.dim, c.rms_eps);
+            // Global RMSNorm over the ENTIRE h_dim (8192 for Qwen4, 2048 for Qwen3.6!)
+            let h_dst: *f32 = ptr_add(s.mtp_h_norm, b * hc_dim);
+            rmsnorm_stream(ptr_add(ctx.h_in, b * hc_dim), &mw.mtp.hnorm, 0, h_dst, hc_dim, c.rms_eps);
             var ci: u64 = 0;
-            while ci < c.hc_mult {
-                mem_copy(cast(ptr_add(s.hc_res, b * hc_dim + ci * c.dim), *u8), cast(dst_x, *const u8), c.dim * 4);
+            while ci < hc_m {
+                let row_i: u64 = b * hc_m + ci;
+                let cat_p: *f32 = ptr_add(s.mtp_eh_f32, row_i * eh_in_dim);
+                mem_copy(cast(cat_p, *u8), cast(e_buf, *const u8), c.dim * 4);
+                mem_copy(cast(ptr_add(cat_p, c.dim), *u8), cast(ptr_add(h_dst, ci * c.dim), *const u8), c.dim * 4);
+                if eh_bf16 { f32_to_bf16_vec(cat_p, ptr_add(s.mtp_eh_bf16, row_i * eh_in_dim), eh_in_dim); }
+                if eh_sum  { prepare_x_sums(cat_p, ptr_add(s.mtp_eh_sum, row_i * eh_in_g), eh_in_dim); }
                 ci += 1;
             }
+            b += nt;
         }
-        if c.ple_layer >= 0 {
-            let eos: u32 = c.ple_eos_token_id;
-            let t0: u32 = ctx.tokens[b];
-            let p1: u32 = select(b >= 1, ctx.tokens[b - 1], s.ple_prev_toks[1]);
-            let p2: u32 = select(b >= 2, ctx.tokens[b - 2], select(b == 1, s.ple_prev_toks[1], s.ple_prev_toks[0]));
-            let cut1: bool = (p1 == eos);
-            let c1: u64 = cast(select(cut1, eos, p1), u64);
-            let cut2: bool = (cut1 || p2 == eos);
-            let c2: u64 = cast(select(cut2, eos, p2), u64);
-            let m2: u64 = (cast(t0, u64) * c.ple_multipliers[0]) ^ (c1 * c.ple_multipliers[1]);
-            let m3: u64 = m2 ^ (c2 * c.ple_multipliers[2]);
-            let ple_dst: *f32 = ptr_add(s.ple_emb, b * c.dim);
-            let per_g: u64 = c.ple_heads_per_ngram;
-            var g_i: u64 = 0;
-            while g_i < per_g {
-                let r2: u64 = (m2 % c.ple_head_vocab_sizes[g_i]) + c.ple_head_offsets[g_i];
-                dequant_row_to_f32(&mw.per_layer_tok_embd, r2, ptr_add(ple_dst, g_i * c.ple_head_dim));
-                let h3: u64 = per_g + g_i;
-                let r3: u64 = (m3 % c.ple_head_vocab_sizes[h3]) + c.ple_head_offsets[h3];
-                dequant_row_to_f32(&mw.per_layer_tok_embd, r3, ptr_add(ple_dst, h3 * c.ple_head_dim));
-                g_i += 1;
+        spin_barrier_wait(bar, nt, &my_ep);
+        let eh_out: *f32 = select(has_hc_global, s.hc_res, s.x);
+        if dim_r0_init < dim_r1_init {
+            mat_batch_dispatch(&mw.mtp.eh_proj, s.mtp_eh_f32, s.mtp_eh_bf16, s.mtp_eh_sum, eh_out, eh_rows, c.dim, dim_r0_init, dim_r1_init);
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+    } else {
+        while b < bt {
+            let tok_id: u64 = cast(ctx.tokens[b], u64);
+            let dst_x: *f32 = ptr_add(s.x, b * c.dim);
+            dequant_row_to_f32(&mw.embed_tokens, tok_id, dst_x);
+            if has_hc_global {
+                var ci: u64 = 0;
+                while ci < c.hc_mult {
+                    mem_copy(cast(ptr_add(s.hc_res, b * hc_dim + ci * c.dim), *u8), cast(dst_x, *const u8), c.dim * 4);
+                    ci += 1;
+                }
             }
-            f32_to_bf16_vec(ple_dst, ptr_add(s.ple_emb_bf16, b * c.dim), c.dim);
+            if c.ple_layer >= 0 {
+                let eos: u32 = c.ple_eos_token_id;
+                let t0: u32 = ctx.tokens[b];
+                let p1: u32 = select(b >= 1, ctx.tokens[b - 1], s.ple_prev_toks[1]);
+                let p2: u32 = select(b >= 2, ctx.tokens[b - 2], select(b == 1, s.ple_prev_toks[1], s.ple_prev_toks[0]));
+                let cut1: bool = (p1 == eos);
+                let c1: u64 = cast(select(cut1, eos, p1), u64);
+                let cut2: bool = (cut1 || p2 == eos);
+                let c2: u64 = cast(select(cut2, eos, p2), u64);
+                let m2: u64 = (cast(t0, u64) * c.ple_multipliers[0]) ^ (c1 * c.ple_multipliers[1]);
+                let m3: u64 = m2 ^ (c2 * c.ple_multipliers[2]);
+                let ple_dst: *f32 = ptr_add(s.ple_emb, b * c.dim);
+                let per_g: u64 = c.ple_heads_per_ngram;
+                var g_i: u64 = 0;
+                while g_i < per_g {
+                    let r2: u64 = (m2 % c.ple_head_vocab_sizes[g_i]) + c.ple_head_offsets[g_i];
+                    dequant_row_to_f32(&mw.per_layer_tok_embd, r2, ptr_add(ple_dst, g_i * c.ple_head_dim));
+                    let h3: u64 = per_g + g_i;
+                    let r3: u64 = (m3 % c.ple_head_vocab_sizes[h3]) + c.ple_head_offsets[h3];
+                    dequant_row_to_f32(&mw.per_layer_tok_embd, r3, ptr_add(ple_dst, h3 * c.ple_head_dim));
+                    g_i += 1;
+                }
+                f32_to_bf16_vec(ple_dst, ptr_add(s.ple_emb_bf16, b * c.dim), c.dim);
+            }
+            b += nt;
         }
-        b += nt;
-    }
-    spin_barrier_wait(bar, nt, &my_ep);
-    if c.ple_layer >= 0 && wid == 0 {
-        if bt == 1 {
-            s.ple_prev_toks[0] = s.ple_prev_toks[1];
-            s.ple_prev_toks[1] = ctx.tokens[0];
-        } else {
-            s.ple_prev_toks[0] = ctx.tokens[bt - 2];
-            s.ple_prev_toks[1] = ctx.tokens[bt - 1];
+        spin_barrier_wait(bar, nt, &my_ep);
+        if c.ple_layer >= 0 && wid == 0 {
+            if ctx.snap_mode {
+                var sb_i: u64 = 0;
+                while sb_i + 1 < bt {
+                    s.snap_ple_toks[sb_i * 2 + 0] = select(sb_i == 0, s.ple_prev_toks[1], ctx.tokens[sb_i - 1]);
+                    s.snap_ple_toks[sb_i * 2 + 1] = ctx.tokens[sb_i];
+                    sb_i += 1;
+                }
+            }
+            if bt == 1 {
+                s.ple_prev_toks[0] = s.ple_prev_toks[1];
+                s.ple_prev_toks[1] = ctx.tokens[0];
+            } else {
+                s.ple_prev_toks[0] = ctx.tokens[bt - 2];
+                s.ple_prev_toks[1] = ctx.tokens[bt - 1];
+            }
         }
     }
 
@@ -894,9 +1023,13 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     let head_tot: u64 = bt * c.n_heads;
     let kvh_tot: u64 = bt * c.n_kv_heads;
 
+    let kc_base: *f32 = select(ctx.is_mtp, s.mtp_k_cache, s.k_cache);
+    let vc_base: *f32 = select(ctx.is_mtp, s.mtp_v_cache, s.v_cache);
+    let n_loop: u64 = select(ctx.is_mtp, 1, c.n_layers);
+
     var l: u64 = 0;
-    while l < c.n_layers {
-        let lw: *const LayerWeights = &mw.layers[l];
+    while l < n_loop {
+        let lw: *const LayerWeights = select(ctx.is_mtp, &mw.mtp.layer, &mw.layers[l]);
 
         // 1.5 Optional Qwen4 Per-Layer N-Gram Embedding (PLE) block (layer 1!)
         if lw.has_ple {
@@ -961,6 +1094,10 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                     var hi_i: u64 = 0;
                     while hi_i + 1 < phist { cs[hi_i] = cs[hi_i + 1]; hi_i += 1; }
                     cs[phist - 1] = cur;
+                    if ctx.snap_mode && bi + 1 < bt {
+                        let dst_pc: *f32 = ptr_add(s.snap_ple_conv, bi * (s.ple_conv_bytes >> 2) + ch * phist);
+                        mem_copy(cast(dst_pc, *u8), cast(cs, *const u8), phist * 4);
+                    }
                     s.hc_res[idx] = s.hc_res[idx] + s.ple_gated[idx] + safe_silu(csum);
                     bi += 1;
                 }
@@ -1052,6 +1189,10 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                     let cur: f32 = qp[ch];
                     let sum: f32 = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
                     h0 = h1; h1 = h2; h2 = cur;
+                    if ctx.snap_mode && bi + 1 < bt {
+                        let dcs: *f32 = ptr_add(s.snap_ssm_conv, bi * (s.ssm_conv_bytes >> 2) + (lw.cache_idx * c.ssm_qkv_dim + ch) * hist_len);
+                        dcs[0] = h0; dcs[1] = h1; dcs[2] = h2;
+                    }
                     qp[ch] = safe_silu(sum);
                     bi += 1;
                 }
@@ -1116,6 +1257,11 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                         hm, qh, kh, vh, zh, &lw.ssm_norm, oh,
                         c.ssm_state_size, c.ssm_head_v_dim, decay, beta, c.rms_eps, c.ssm_sigmoid_gate,
                     );
+                    if ctx.snap_mode && bi + 1 < bt {
+                        let h_elem: u64 = c.ssm_head_v_dim * c.ssm_state_size;
+                        let dhm: *f32 = ptr_add(s.snap_ssm_h, bi * (s.ssm_h_bytes >> 2) + (lw.cache_idx * c.ssm_dt_rank + hv) * h_elem);
+                        mem_copy(cast(dhm, *u8), cast(hm, *const u8), h_elem * 4);
+                    }
                     if so_bf16 { f32_to_bf16_vec(oh, ptr_add(s.xb_bf16, off_h), c.ssm_head_v_dim); }
                     if so_sum  { prepare_x_sums(oh, ptr_add(s.x_sum, bi * ssm_g + hv * hv_g), c.ssm_head_v_dim); }
                     bi += 1;
@@ -1202,8 +1348,8 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                     ptr_add(s.cos_tab, p * half), ptr_add(s.sin_tab, p * half),
                 );
                 let kv_dst: u64 = (lw.cache_idx * c.max_seq + p) * c.kv_dim + off;
-                mem_copy(cast(ptr_add(s.k_cache, kv_dst), *u8), cast(k_src, *const u8), c.head_dim * 4);
-                mem_copy(cast(ptr_add(s.v_cache, kv_dst), *u8), cast(v_src, *const u8), c.head_dim * 4);
+                mem_copy(cast(ptr_add(kc_base, kv_dst), *u8), cast(k_src, *const u8), c.head_dim * 4);
+                mem_copy(cast(ptr_add(vc_base, kv_dst), *u8), cast(v_src, *const u8), c.head_dim * 4);
                 ki += nt;
             }
             spin_barrier_wait(bar, nt, &my_ep);
@@ -1217,7 +1363,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                 let bi: u64 = hi / c.n_heads;
                 let h: u64 = hi - bi * c.n_heads;
                 let p: u64 = pos0 + bi;
-                attn_head_causal(c, s, lw.cache_idx, bi, p, h);
+                attn_head_causal(c, s, kc_base, vc_base, lw.cache_idx, bi, p, h);
                 let off: u64 = bi * c.q_dim + h * c.head_dim;
                 if c.has_gated_attn {
                     let ao: *f32 = ptr_add(s.attn_out, off);
@@ -1686,22 +1832,64 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
         l += 1;
     }
 
-    // 3. Final RMSNorm (OR Qwen4 HC Head Mixer!) + lm_head ONLY for the LAST token in the batch!
-    if ctx.compute_logits {
-        let last_b: u64 = bt - 1;
-        let lm_bf16: bool = (mw.lm_head.kind == WeightKind.BF16);
+    // 2.9 Optional save of pre-head hidden residual [bt, hc_dim] for MTP!
+    if ctx.save_h_dst != null {
+        let src_h: *const f32 = select(has_hc_global, s.hc_res, s.x);
+        b = wid;
+        while b < bt {
+            mem_copy(cast(ptr_add(ctx.save_h_dst, b * hc_dim), *u8), cast(ptr_add(src_h, b * hc_dim), *const u8), hc_dim * 4);
+            b += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+    }
+
+    // 3. Final RMSNorm (OR Qwen4 HC Head Mixer!) + lm_head (all bt tokens for verify, OR last token!)
+    if ctx.all_logits_dst != null {
+        let lm_bf16: bool = (bt >= 2 || mw.lm_head.kind == WeightKind.BF16);
         let lm_sum: bool = kind_needs_x_sum(mw.lm_head.kind);
         if has_hc_global {
+            let hn: *const NormVec   = select(ctx.is_mtp, &mw.mtp.hc_head_norm, &mw.hc_head_norm);
+            let hd: *const WeightMat = select(ctx.is_mtp, &mw.mtp.hc_head_down, &mw.hc_head_down);
+            let hu: *const WeightMat = select(ctx.is_mtp, &mw.mtp.hc_head_up,   &mw.hc_head_up);
+            hc_mix_parallel(c, s, bar, wid, nt, &my_ep, s.hc_res, bt, hn, hd, hu, false, lm_bf16, lm_sum);
+        } else {
+            let fn_w: *const NormVec = select(ctx.is_mtp, &mw.mtp.shared_head_norm, &mw.final_norm);
+            b = wid;
+            while b < bt {
+                rmsnorm_prepare(
+                    ptr_add(s.x, b * c.dim), fn_w,
+                    ptr_add(s.xb, b * c.dim), ptr_add(s.xb_bf16, b * c.dim), ptr_add(s.x_sum, b * dim_g),
+                    c.dim, c.rms_eps, lm_bf16, lm_sum,
+                );
+                b += nt;
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+        }
+        let lm_r0: u64 = (((c.vocab_size >> 2) * wid) / nt) << 2;
+        let lm_r1: u64 = (((c.vocab_size >> 2) * (wid + 1)) / nt) << 2;
+        if lm_r0 < lm_r1 {
+            mat_batch_dispatch(&mw.lm_head, s.xb, s.xb_bf16, s.x_sum, ctx.all_logits_dst, bt, c.vocab_size, lm_r0, lm_r1);
+        }
+    } else if ctx.compute_logits {
+        let last_b: u64 = bt - 1;
+        let lm_w: *const WeightMat = select(ctx.is_mtp && mw.mtp.has_q4_lm, &mw.mtp.q4_lm_head, &mw.lm_head);
+        let lm_bf16: bool = (lm_w.kind == WeightKind.BF16);
+        let lm_sum: bool = kind_needs_x_sum(lm_w.kind);
+        if has_hc_global {
+            let hn: *const NormVec   = select(ctx.is_mtp, &mw.mtp.hc_head_norm, &mw.hc_head_norm);
+            let hd: *const WeightMat = select(ctx.is_mtp, &mw.mtp.hc_head_down, &mw.hc_head_down);
+            let hu: *const WeightMat = select(ctx.is_mtp, &mw.mtp.hc_head_up,   &mw.hc_head_up);
             hc_mix_parallel(
                 c, s, bar, wid, nt, &my_ep,
                 ptr_add(s.hc_res, last_b * hc_dim), 1,
-                &mw.hc_head_norm, &mw.hc_head_down, &mw.hc_head_up,
+                hn, hd, hu,
                 false, lm_bf16, lm_sum,
             );
         } else {
+            let fn_w: *const NormVec = select(ctx.is_mtp, &mw.mtp.shared_head_norm, &mw.final_norm);
             if wid == 0 {
                 rmsnorm_prepare(
-                    ptr_add(s.x, last_b * c.dim), &mw.final_norm,
+                    ptr_add(s.x, last_b * c.dim), fn_w,
                     s.xb, s.xb_bf16, s.x_sum,
                     c.dim, c.rms_eps, lm_bf16, lm_sum,
                 );
@@ -1711,7 +1899,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
         let lm_r0: u64 = (((c.vocab_size >> 2) * wid) / nt) << 2;
         let lm_r1: u64 = (((c.vocab_size >> 2) * (wid + 1)) / nt) << 2;
         if lm_r0 < lm_r1 {
-            matvec_dispatch(&mw.lm_head, s.xb, s.xb_bf16, s.x_sum, s.logits, lm_r0, lm_r1);
+            matvec_dispatch(lm_w, s.xb, s.xb_bf16, s.x_sum, s.logits, lm_r0, lm_r1);
         }
     }
 }
@@ -1734,8 +1922,140 @@ fn transformer_forward_batch(
             mw: mw, s: s, bar: &bar, nt: nt,
             tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
             compute_logits: is_last,
+            is_mtp: false, h_in: null, save_h_dst: null, all_logits_dst: null, snap_mode: false,
         };
         thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
         done += bt;
     }
+}
+
+// Prefill trunk while saving pre-head hidden states [n_tok, mtp_h_dim] for MTP KV initialization!
+fn transformer_forward_prefill_mtp(
+    mw: *const ModelWeights, s: *RunState,
+    pool: *ThreadPool, nt: u64,
+    tokens: *const u32, n_tok: u64,
+    pos0: u64, h_dst: *f32, compute_logits: bool,
+) -> void {
+    var done: u64 = 0;
+    while done < n_tok {
+        let rem: u64 = n_tok - done;
+        let bt: u64 = select(rem >= PREFILL_TILE, PREFILL_TILE, rem);
+        let is_last: bool = (done + bt == n_tok) && compute_logits;
+        var bar: SpinBarrier;
+        bar.arrived = 0;
+        bar.epoch = 0;
+        var ctx: ForwardBatchCtx = ForwardBatchCtx {
+            mw: mw, s: s, bar: &bar, nt: nt,
+            tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
+            compute_logits: is_last,
+            is_mtp: false, h_in: null,
+            save_h_dst: ptr_add(h_dst, done * s.mtp_h_dim),
+            all_logits_dst: null, snap_mode: false,
+        };
+        thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
+        done += bt;
+    }
+}
+
+// Batched speculative verification: runs trunk on bt <= 5 tokens, saves snapshots [0..bt-2],
+// saves hidden states -> s.mtp_verify_h[0..bt-1], and computes ALL logits -> s.mtp_verify_logits[0..bt-1]!
+fn transformer_forward_verify(
+    mw: *const ModelWeights, s: *RunState,
+    pool: *ThreadPool, nt: u64,
+    tokens: *const u32, bt: u64, pos0: u64,
+) -> void {
+    var bar: SpinBarrier;
+    bar.arrived = 0;
+    bar.epoch = 0;
+    var ctx: ForwardBatchCtx = ForwardBatchCtx {
+        mw: mw, s: s, bar: &bar, nt: nt,
+        tokens: tokens, bt: bt, pos0: pos0,
+        compute_logits: false,
+        is_mtp: false, h_in: null,
+        save_h_dst: s.mtp_verify_h,
+        all_logits_dst: s.mtp_verify_logits,
+        snap_mode: (bt > 1),
+    };
+    thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
+}
+
+// Run MTP draft head (blk.40) on 1 or more (token, h_in) pairs!
+fn mtp_forward_batch(
+    mw: *const ModelWeights, s: *RunState,
+    pool: *ThreadPool, nt: u64,
+    tokens: *const u32, h_in: *const f32,
+    n_tok: u64, pos0: u64,
+    out_h_dst: *f32, compute_logits: bool,
+) -> void {
+    var done: u64 = 0;
+    while done < n_tok {
+        let rem: u64 = n_tok - done;
+        let bt: u64 = select(rem >= MTP_TILE, MTP_TILE, rem);
+        let is_last: bool = (done + bt == n_tok) && compute_logits;
+        var bar: SpinBarrier;
+        bar.arrived = 0;
+        bar.epoch = 0;
+        var dst_h: *f32 = null;
+        if out_h_dst != null { dst_h = ptr_add(out_h_dst, done * s.mtp_h_dim); }
+        var ctx: ForwardBatchCtx = ForwardBatchCtx {
+            mw: mw, s: s, bar: &bar, nt: nt,
+            tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
+            compute_logits: is_last,
+            is_mtp: true,
+            h_in: ptr_add(h_in, done * s.mtp_h_dim),
+            save_h_dst: dst_h,
+            all_logits_dst: null, snap_mode: false,
+        };
+        thread_pool_run(pool, transformer_batch_worker, cast(&ctx, *alias u8));
+        done += bt;
+    }
+}
+
+struct SnapRestoreCtx {
+    s: *RunState,
+    nt: u64,
+    snap_idx: u64,
+}
+
+fn snap_restore_worker(raw_ctx: *u8, wid: u64) -> void {
+    let ctx: *alias SnapRestoreCtx = cast(raw_ctx, *alias SnapRestoreCtx);
+    let s: *RunState = ctx.s;
+    let nt: u64 = ctx.nt;
+    let si: u64 = ctx.snap_idx;
+    if s.ssm_h_bytes > 0 {
+        let c0: u64 = (s.ssm_h_bytes * wid) / nt;
+        let c1: u64 = (s.ssm_h_bytes * (wid + 1)) / nt;
+        if c0 < c1 {
+            let src: *const u8 = ptr_add(cast(s.snap_ssm_h, *const u8), si * s.ssm_h_bytes + c0);
+            let dst: *u8 = ptr_add(cast(s.ssm_h_state, *u8), c0);
+            mem_copy(dst, src, c1 - c0);
+        }
+    }
+    if s.ssm_conv_bytes > 0 {
+        let c0: u64 = (s.ssm_conv_bytes * wid) / nt;
+        let c1: u64 = (s.ssm_conv_bytes * (wid + 1)) / nt;
+        if c0 < c1 {
+            let src: *const u8 = ptr_add(cast(s.snap_ssm_conv, *const u8), si * s.ssm_conv_bytes + c0);
+            let dst: *u8 = ptr_add(cast(s.ssm_conv_state, *u8), c0);
+            mem_copy(dst, src, c1 - c0);
+        }
+    }
+    if s.ple_conv_bytes > 0 {
+        let c0: u64 = (s.ple_conv_bytes * wid) / nt;
+        let c1: u64 = (s.ple_conv_bytes * (wid + 1)) / nt;
+        if c0 < c1 {
+            let src: *const u8 = ptr_add(cast(s.snap_ple_conv, *const u8), si * s.ple_conv_bytes + c0);
+            let dst: *u8 = ptr_add(cast(s.ple_conv_state, *u8), c0);
+            mem_copy(dst, src, c1 - c0);
+        }
+        if wid == 0 {
+            s.ple_prev_toks[0] = s.snap_ple_toks[si * 2 + 0];
+            s.ple_prev_toks[1] = s.snap_ple_toks[si * 2 + 1];
+        }
+    }
+}
+
+fn run_state_restore_snapshot(s: *RunState, pool: *ThreadPool, nt: u64, snap_idx: u64) -> void {
+    var ctx: SnapRestoreCtx = SnapRestoreCtx { s: s, nt: nt, snap_idx: snap_idx };
+    thread_pool_run(pool, snap_restore_worker, cast(&ctx, *alias u8));
 }

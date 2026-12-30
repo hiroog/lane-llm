@@ -163,11 +163,29 @@ struct LayerWeights {
     moe_sh_down: WeightMat,      // [dim, shared_ffn_dim]
 }
 
+struct MtpWeights {
+    enabled: bool,
+    has_hc: bool,             // true for Qwen4 (hc_head_*), false for Qwen3.6 (shared_head_norm)
+    layer: LayerWeights,      // Full-Attention + MoE block (blk.40)
+    eh_proj: WeightMat,       // [dim, 2 * dim]
+    enorm: NormVec,           // [dim]
+    hnorm: NormVec,           // [hc_dim] for Qwen4, [dim] for Qwen3.6
+    hc_head_norm: NormVec,    // [hc_dim]
+    hc_head_down: WeightMat,  // [hc_low_rank, hc_dim]
+    hc_head_up: WeightMat,    // [hc_dim, hc_low_rank]
+    shared_head_norm: NormVec,// [dim]
+    has_q4_lm: bool,          // fast Q4_1_LANE draft lm_head (target verify still uses exact lm_head!)
+    q4_lm_head: WeightMat,    // [vocab_size, dim] Q4_1_LANE
+    q4_lm_slab: *u8,
+}
+
 struct ModelWeights {
     cfg: ModelConfig,
     mf: MappedFile,
     extra_shards: [MappedFile; 7], // shards 2..8 for split GGUF files
     n_extra_shards: u64,
+    mtp_mf: MappedFile,       // optional external sidecar MTP GGUF (e.g. mtp-Qwen4-35B-A3B-Q8_0.gguf)
+    has_mtp_mf: bool,
     embed_tokens: WeightMat,
     lm_head: WeightMat,
     final_norm: NormVec,
@@ -177,6 +195,7 @@ struct ModelWeights {
     hc_head_up: WeightMat,
     per_layer_tok_embd: WeightMat,
     layers: *LayerWeights, // dynamically allocated [cfg.n_layers]
+    mtp: MtpWeights,       // Multi-Token Prediction draft head (blk.40)
     quant_slab: *u8,       // optional on-the-fly quantized slab (Q8_0_LANE or Q4_1_LANE)
     quant_slab_bytes: u64,
 }
@@ -337,11 +356,13 @@ fn config_load_json(path: *const u8) -> ModelConfig {
 
 fn model_weights_free(mw: *ModelWeights) -> void {
     if mw.quant_slab != null { free_aligned64(mw.quant_slab); mw.quant_slab = null; }
+    if mw.mtp.q4_lm_slab != null { free_aligned64(mw.mtp.q4_lm_slab); mw.mtp.q4_lm_slab = null; }
     if mw.layers != null { free_aligned64(cast(mw.layers, *u8)); mw.layers = null; }
     var si: u64 = 0;
     while si < mw.n_extra_shards {
         unmap_file(&mw.extra_shards[si]);
         si += 1;
     }
+    if mw.has_mtp_mf { unmap_file(&mw.mtp_mf); mw.has_mtp_mf = false; }
     unmap_file(&mw.mf);
 }

@@ -124,3 +124,165 @@ fn sample_token(
     }
     return top_idx[0];
 }
+
+// Draft sampling with exact Top-K/Top-P probability & confidence margin return (for adaptive early-stop MTP!)
+fn sample_token_with_prob(
+    logits: *f32, vocab_size: u64,
+    sc: *SamplerConfig,
+    recent: *const u32, n_recent: u64,
+    prob_out: *f32,
+    margin_out: *f32,
+) -> u32 {
+    apply_rep_penalty(logits, vocab_size, recent, n_recent, sc.rep_penalty);
+    if sc.temp <= 1e-4 {
+        var best_i: u64 = 0;
+        var best_v: f32 = logits[0];
+        var sec_v: f32 = -1e30;
+        var i: u64 = 1;
+        while i < vocab_size {
+            let v: f32 = logits[i];
+            if v > best_v { sec_v = best_v; best_v = v; best_i = i; }
+            else if v > sec_v { sec_v = v; }
+            i += 1;
+        }
+        *prob_out = 1.0;
+        *margin_out = best_v - sec_v;
+        return cast(best_i, u32);
+    }
+    let K: u64 = min(max(sc.top_k, 1), 64);
+    var top_val: [f32; 64];
+    var top_idx: [u32; 64];
+    var k: u64 = 0;
+    while k < K { top_val[k] = -1e30; top_idx[k] = 0; k += 1; }
+    var min_pos: u64 = 0;
+    var min_v: f32 = -1e30;
+    var i: u64 = 0;
+    while i < vocab_size {
+        let v: f32 = logits[i];
+        if v > min_v {
+            top_val[min_pos] = v; top_idx[min_pos] = cast(i, u32);
+            min_v = top_val[0]; min_pos = 0;
+            var j: u64 = 1;
+            while j < K { if top_val[j] < min_v { min_v = top_val[j]; min_pos = j; } j += 1; }
+        }
+        i += 1;
+    }
+    var a: u64 = 1;
+    while a < K {
+        let kv: f32 = top_val[a]; let ki: u32 = top_idx[a];
+        var b: u64 = a;
+        while b > 0 && top_val[b - 1] < kv { top_val[b] = top_val[b - 1]; top_idx[b] = top_idx[b - 1]; b -= 1; }
+        top_val[b] = kv; top_idx[b] = ki;
+        a += 1;
+    }
+    let inv_t: f32 = 1.0 / sc.temp;
+    let max_l: f32 = top_val[0];
+    var probs: [f32; 64];
+    var sum_p: f32 = 0.0;
+    k = 0;
+    while k < K { let p: f32 = expf((top_val[k] - max_l) * inv_t); probs[k] = p; sum_p += p; k += 1; }
+    var cum: f32 = 0.0;
+    var cutoff: u64 = K;
+    k = 0;
+    while k < K { probs[k] = probs[k] / sum_p; cum += probs[k]; if cum >= sc.top_p { cutoff = k + 1; break; } k += 1; }
+    let r: f32 = rand_f32(&sc.rng) * cum;
+    var acc: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        acc += probs[k];
+        if r <= acc {
+            let p_sel: f32 = probs[k] / cum;
+            *prob_out = p_sel;
+            *margin_out = p_sel;
+            return top_idx[k];
+        }
+        k += 1;
+    }
+    *prob_out = probs[0] / cum;
+    *margin_out = probs[0] / cum;
+    return top_idx[0];
+}
+
+// Lossless speculative verification (exact argmax when temp<=0, Leviathan rejection sampling when temp>0)
+fn sample_spec_verify(
+    logits: *f32, vocab_size: u64,
+    sc: *SamplerConfig,
+    recent: *const u32, n_recent: u64,
+    draft_tok: u32, q_prob: f32,
+    corr_out: *u32,
+) -> bool {
+    apply_rep_penalty(logits, vocab_size, recent, n_recent, sc.rep_penalty);
+    if sc.temp <= 1e-4 {
+        let t: u32 = sample_argmax(logits, vocab_size);
+        *corr_out = t;
+        return t == draft_tok;
+    }
+    let K: u64 = min(max(sc.top_k, 1), 64);
+    var top_val: [f32; 64];
+    var top_idx: [u32; 64];
+    var k: u64 = 0;
+    while k < K { top_val[k] = -1e30; top_idx[k] = 0; k += 1; }
+    var min_pos: u64 = 0;
+    var min_v: f32 = -1e30;
+    var i: u64 = 0;
+    while i < vocab_size {
+        let v: f32 = logits[i];
+        if v > min_v {
+            top_val[min_pos] = v; top_idx[min_pos] = cast(i, u32);
+            min_v = top_val[0]; min_pos = 0;
+            var j: u64 = 1;
+            while j < K { if top_val[j] < min_v { min_v = top_val[j]; min_pos = j; } j += 1; }
+        }
+        i += 1;
+    }
+    var a: u64 = 1;
+    while a < K {
+        let kv: f32 = top_val[a]; let ki: u32 = top_idx[a];
+        var b: u64 = a;
+        while b > 0 && top_val[b - 1] < kv { top_val[b] = top_val[b - 1]; top_idx[b] = top_idx[b - 1]; b -= 1; }
+        top_val[b] = kv; top_idx[b] = ki;
+        a += 1;
+    }
+    let inv_t: f32 = 1.0 / sc.temp;
+    let max_l: f32 = top_val[0];
+    var probs: [f32; 64];
+    var sum_p: f32 = 0.0;
+    k = 0;
+    while k < K { let p: f32 = expf((top_val[k] - max_l) * inv_t); probs[k] = p; sum_p += p; k += 1; }
+    var cum: f32 = 0.0;
+    var cutoff: u64 = K;
+    k = 0;
+    while k < K { probs[k] = probs[k] / sum_p; cum += probs[k]; if cum >= sc.top_p { cutoff = k + 1; break; } k += 1; }
+    var p_target: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        probs[k] = probs[k] / cum;
+        if top_idx[k] == draft_tok { p_target = probs[k]; }
+        k += 1;
+    }
+    if p_target > 0.0 && (p_target >= q_prob || rand_f32(&sc.rng) * q_prob < p_target) {
+        return true;
+    }
+    // Rejected: sample correction token from target distribution (zeroing/reducing rejected token)
+    var rsum: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        if top_idx[k] == draft_tok {
+            let diff: f32 = probs[k] - q_prob;
+            probs[k] = select(diff > 0.0, diff, 0.0);
+        }
+        rsum += probs[k];
+        k += 1;
+    }
+    if rsum <= 1e-12 { *corr_out = top_idx[0]; return false; }
+    let rv: f32 = rand_f32(&sc.rng) * rsum;
+    var acc: f32 = 0.0;
+    k = 0;
+    while k < cutoff {
+        acc += probs[k];
+        if rv <= acc { *corr_out = top_idx[k]; return false; }
+        k += 1;
+    }
+    *corr_out = top_idx[0];
+    return false;
+}

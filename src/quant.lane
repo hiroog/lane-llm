@@ -413,20 +413,21 @@ fn quantize_rows_to_q4(src: *const WeightMat, dst: *u8, r0: u64, r1: u64) -> voi
     let qs_bytes: u64 = cols >> 1;
     let sc_bytes: u64 = n_groups << 1;
     let rb: u64 = q4_row_bytes(cols);
+    let row_buf: *f32 = cast(alloc_aligned64(cols * 4), *f32);
 
     var r: u64 = r0;
     while r < r1 {
+        dequant_row_to_f32(src, r, row_buf);
         let drow: *u8 = ptr_add(dst, r * rb);
         let qs_out: *u8 = drow;
         let sc_out: *bf16 = cast(ptr_add(drow, qs_bytes), *bf16);
         let mn_out: *bf16 = cast(ptr_add(drow, qs_bytes + sc_bytes), *bf16);
-        let row_off: u64 = r * cols;
 
         var g: u64 = 0;
         while g < n_groups {
-            let base: u64 = row_off + (g << 5);
-            let v0: f32x16 = load_16_f32(src.kind, src.data, base);
-            let v1: f32x16 = load_16_f32(src.kind, src.data, base + 16);
+            let base: u64 = g << 5;
+            let v0: f32x16 = load_aligned(f32x16, ptr_add(row_buf, base));
+            let v1: f32x16 = load_aligned(f32x16, ptr_add(row_buf, base + 16));
             let wmin: f32 = min(hmin(v0), hmin(v1));
             let wmax: f32 = max(hmax(v0), hmax(v1));
 
@@ -442,8 +443,8 @@ fn quantize_rows_to_q4(src: *const WeightMat, dst: *u8, r0: u64, r1: u64) -> voi
             let qdst: *u8 = ptr_add(qs_out, g << 4);
             var j: u64 = 0;
             while j < 16 {
-                let f0: f32 = (load_1_f32(src.kind, src.data, base + j) - mn_eff) * inv_s + 0.5;
-                let f1: f32 = (load_1_f32(src.kind, src.data, base + j + 16) - mn_eff) * inv_s + 0.5;
+                let f0: f32 = (row_buf[base + j] - mn_eff) * inv_s + 0.5;
+                let f1: f32 = (row_buf[base + j + 16] - mn_eff) * inv_s + 0.5;
                 var q0: i32 = cast(f0, i32);
                 var q1: i32 = cast(f1, i32);
                 if q0 < 0 { q0 = 0; } else if q0 > 15 { q0 = 15; }
@@ -455,6 +456,7 @@ fn quantize_rows_to_q4(src: *const WeightMat, dst: *u8, r0: u64, r1: u64) -> voi
         }
         r += 1;
     }
+    free_aligned64(cast(row_buf, *u8));
 }
 
 struct QuantJobCtx {
@@ -538,6 +540,43 @@ fn model_quantize_weights(mw: *ModelWeights, dst_kind: WeightKind, pool: *Thread
     };
     thread_pool_run(pool, model_quant_worker, cast(&qctx, *alias u8));
     free_aligned64(cast(src_layers, *u8));
+}
+
+struct MtpLmQuantCtx {
+    src: WeightMat,
+    dst: *u8,
+    next_chunk: u64,
+}
+
+fn mtp_lm_quant_worker(raw: *u8, wid: u64) -> void {
+    let ctx: *alias MtpLmQuantCtx = cast(raw, *alias MtpLmQuantCtx);
+    let n_chunks: u64 = 64;
+    loop {
+        let ch: u64 = atomic_add(&ctx.next_chunk, 1, relaxed);
+        if ch >= n_chunks { break; }
+        let r0: u64 = (ctx.src.rows * ch) / n_chunks;
+        let r1: u64 = (ctx.src.rows * (ch + 1)) / n_chunks;
+        quantize_rows_to_q4(&ctx.src, ctx.dst, r0, r1);
+    }
+}
+
+// Build a 2x-smaller Q4_1_LANE draft lm_head in RAM for ultra-fast MTP drafting (target verify stays 100% lossless!)
+fn mtp_prepare_q4_lm_head(mw: *ModelWeights, pool: *ThreadPool) -> void {
+    if !mw.mtp.enabled || mw.mtp.has_q4_lm { return; }
+    if mw.lm_head.kind == WeightKind.Q4_1_LANE || mw.lm_head.kind == WeightKind.GGUF_Q4_0 || mw.lm_head.kind == WeightKind.GGUF_Q4_K {
+        return;
+    }
+    let sz: u64 = mat_storage_bytes(WeightKind.Q4_1_LANE, mw.lm_head.rows, mw.lm_head.cols);
+    mw.mtp.q4_lm_slab = alloc_aligned64(sz);
+    mw.mtp.q4_lm_head = WeightMat {
+        kind: WeightKind.Q4_1_LANE,
+        data: mw.mtp.q4_lm_slab,
+        rows: mw.lm_head.rows,
+        cols: mw.lm_head.cols,
+    };
+    var qctx: MtpLmQuantCtx = MtpLmQuantCtx { src: mw.lm_head, dst: mw.mtp.q4_lm_slab, next_chunk: 0 };
+    thread_pool_run(pool, mtp_lm_quant_worker, cast(&qctx, *alias u8));
+    mw.mtp.has_q4_lm = true;
 }
 
 // ==================== Universal Helper: Per-32-Group Sum for Q4/Q8 ====================
@@ -697,6 +736,32 @@ fn dequant_sb256_to_bf16(kind: WeightKind, row_base: *const u8, sb: u64, dst: *b
                 store_unaligned(ptr_add(dst, ob + 0),  cast(iq4nl_lookup16(bv & mask15) * dl, bf16x16));
                 store_unaligned(ptr_add(dst, ob + 16), cast(iq4nl_lookup16(bv >> sh4) * dl, bf16x16));
                 ib += 1;
+            }
+        }
+        case WeightKind.F16: {
+            let src: *const f16 = cast(ptr_add(row_base, sb * 512), *const f16);
+            var k: u64 = 0;
+            while k < 256 {
+                let v: f32x16 = cast(load_unaligned(f16x16, ptr_add(src, k)), f32x16);
+                store_unaligned(ptr_add(dst, k), cast(v, bf16x16));
+                k += 16;
+            }
+        }
+        case WeightKind.F32: {
+            let src: *const f32 = cast(ptr_add(row_base, sb * 1024), *const f32);
+            var k: u64 = 0;
+            while k < 256 {
+                let v: f32x16 = load_unaligned(f32x16, ptr_add(src, k));
+                store_unaligned(ptr_add(dst, k), cast(v, bf16x16));
+                k += 16;
+            }
+        }
+        case WeightKind.BF16: {
+            let src: *const bf16 = cast(ptr_add(row_base, sb * 512), *const bf16);
+            var k: u64 = 0;
+            while k < 256 {
+                store_unaligned(ptr_add(dst, k), load_unaligned(bf16x32, ptr_add(src, k)));
+                k += 32;
             }
         }
         default: {}

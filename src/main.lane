@@ -235,6 +235,7 @@ fn run_turn(
     system_prompt: *const u8,
     user_text: *const u8, enable_think: bool, max_tokens: u64,
     pos_io: *u64, is_first: bool,
+    use_mtp: bool, mtp_draft_k: u64,
 ) -> void {
     let c: *const ModelConfig = &mw.cfg;
     var prompt_ids: [u32; 2048];
@@ -246,41 +247,169 @@ fn run_turn(
         *pos_io = 0;
     }
 
-    // 1. Batch Prefill (8 tokens at a time!)
+    let mtp_on: bool = (use_mtp && mw.mtp.enabled && s.mtp_enabled && mtp_draft_k >= 1);
+
+    // 1. Batch Prefill (+ MTP KV cache warm-up if enabled!)
     let t_pf0: f64 = time_now_ms();
-    transformer_forward_batch(mw, s, pool, nt, &prompt_ids[0], n_prompt, *pos_io, true);
+    if mtp_on {
+        let pos0: u64 = *pos_io;
+        transformer_forward_prefill_mtp(mw, s, pool, nt, &prompt_ids[0], n_prompt, pos0, s.mtp_h_prefill, true);
+        if pos0 > 0 {
+            mtp_forward_batch(mw, s, pool, nt, &prompt_ids[0], s.mtp_cur_h, 1, pos0 - 1, null, false);
+        }
+        if n_prompt > 1 {
+            mtp_forward_batch(mw, s, pool, nt, ptr_add(&prompt_ids[0], 1), s.mtp_h_prefill, n_prompt - 1, pos0, null, false);
+        }
+        mem_copy(cast(s.mtp_cur_h, *u8), cast(ptr_add(s.mtp_h_prefill, (n_prompt - 1) * s.mtp_h_dim), *const u8), s.mtp_h_dim * 4);
+    } else {
+        transformer_forward_batch(mw, s, pool, nt, &prompt_ids[0], n_prompt, *pos_io, true);
+    }
     let pf_ms: f64 = time_now_ms() - t_pf0;
     *pos_io += n_prompt;
 
-    // 2. Autoregressive Decode
+    // 2. Autoregressive OR MTP Speculative Decode!
     var recent: [u32; 64];
     var n_recent: u64 = 0;
     var next_tok: u32 = sample_token(s.logits, c.vocab_size, sc, &recent[0], n_recent);
     var gen_cnt: u64 = 0;
+    var mtp_steps: u64 = 0;
+    var mtp_drafted_tot: u64 = 0;
+    var mtp_accepted_tot: u64 = 0;
     let t_dec0: f64 = time_now_ms();
 
-    while gen_cnt < max_tokens && *pos_io < c.max_seq {
-        if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
-            // Feed EOS into KV cache so multi-turn history stays exact
-            var eos_arr: [u32; 1];
-            eos_arr[0] = next_tok;
-            transformer_forward_batch(mw, s, pool, nt, &eos_arr[0], 1, *pos_io, false);
-            *pos_io += 1;
-            break;
-        }
-        var plen: u64 = 0;
-        let piece: *const u8 = tok_decode(tok, next_tok, &plen);
-        stdout_write(piece, plen);
-        recent[n_recent & 63] = next_tok;
-        if n_recent < 64 { n_recent += 1; }
-        gen_cnt += 1;
+    if mtp_on {
+        while gen_cnt < max_tokens && *pos_io < c.max_seq {
+            if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
+                var eos_arr: [u32; 1];
+                eos_arr[0] = next_tok;
+                if *pos_io > 0 {
+                    mtp_forward_batch(mw, s, pool, nt, &eos_arr[0], s.mtp_cur_h, 1, *pos_io - 1, null, false);
+                }
+                transformer_forward_prefill_mtp(mw, s, pool, nt, &eos_arr[0], 1, *pos_io, s.mtp_cur_h, false);
+                *pos_io += 1;
+                break;
+            }
+            var plen: u64 = 0;
+            let piece: *const u8 = tok_decode(tok, next_tok, &plen);
+            stdout_write(piece, plen);
+            recent[n_recent & 63] = next_tok;
+            if n_recent < 64 { n_recent += 1; }
+            gen_cnt += 1;
+            if gen_cnt >= max_tokens || *pos_io + 2 >= c.max_seq { break; }
 
-        if gen_cnt >= max_tokens { break; }
-        var cur_arr: [u32; 1];
-        cur_arr[0] = next_tok;
-        transformer_forward_batch(mw, s, pool, nt, &cur_arr[0], 1, *pos_io, true);
-        *pos_io += 1;
-        next_tok = sample_token(s.logits, c.vocab_size, sc, &recent[0], min(n_recent, 64));
+            let k_lim: u64 = min(min(mtp_draft_k, MTP_MAX_DRAFT), min(max_tokens - gen_cnt, c.max_seq - *pos_io - 1));
+            var draft_toks: [u32; 6];
+            var draft_probs: [f32; 6];
+            draft_toks[0] = next_tok;
+
+            // Phase A: Draft up to k_lim future tokens using 1-layer MTP head (+ confidence early-stop!)
+            var d_recent: [u32; 64];
+            var d_nrec: u64 = n_recent;
+            mem_copy(cast(&d_recent[0], *u8), cast(&recent[0], *const u8), 64 * 4);
+            var n_draft: u64 = 0;
+            var cur_h: *const f32 = s.mtp_cur_h;
+            var dk: u64 = 0;
+            while dk < k_lim {
+                mtp_forward_batch(mw, s, pool, nt, &draft_toks[dk], cur_h, 1, *pos_io - 1 + dk, s.mtp_draft_h, true);
+                var dp: f32 = 1.0;
+                var margin: f32 = 10.0;
+                let dt: u32 = sample_token_with_prob(s.logits, c.vocab_size, sc, &d_recent[0], min(d_nrec, 64), &dp, &margin);
+                draft_toks[dk + 1] = dt;
+                draft_probs[dk] = dp;
+                d_recent[d_nrec & 63] = dt;
+                if d_nrec < 64 { d_nrec += 1; }
+                cur_h = s.mtp_draft_h;
+                n_draft += 1;
+                if dt == c.eos_token_id || dt == c.eos_token_id2 { break; }
+                // Adaptive confidence early-stop: avoid wasting extra draft passes on high-entropy tokens!
+                if sc.temp <= 1e-4 {
+                    if margin < 1.2 { break; }
+                } else {
+                    if dp < 0.65 { break; }
+                }
+                dk += 1;
+            }
+            mtp_drafted_tot += n_draft;
+            mtp_steps += 1;
+
+            // Phase B: Verify all B = 1 + n_draft tokens in ONE batched trunk forward!
+            let B: u64 = 1 + n_draft;
+            transformer_forward_verify(mw, s, pool, nt, &draft_toks[0], B, *pos_io);
+
+            // Phase C: Exact Accept / Reject + Bonus Token!
+            var n_kept: u64 = 1;
+            var rejected: bool = false;
+            var hit_eos: bool = false;
+            var final_next: u32 = 0;
+            var j: u64 = 0;
+            while j < n_draft {
+                let lg_j: *f32 = ptr_add(s.mtp_verify_logits, j * c.vocab_size);
+                var corr: u32 = 0;
+                let ok: bool = sample_spec_verify(lg_j, c.vocab_size, sc, &recent[0], min(n_recent, 64), draft_toks[j + 1], draft_probs[j], &corr);
+                if ok {
+                    n_kept += 1;
+                    mtp_accepted_tot += 1;
+                    let acc_t: u32 = draft_toks[j + 1];
+                    if acc_t == c.eos_token_id || acc_t == c.eos_token_id2 {
+                        hit_eos = true;
+                        break;
+                    }
+                    var alen: u64 = 0;
+                    let ap: *const u8 = tok_decode(tok, acc_t, &alen);
+                    stdout_write(ap, alen);
+                    recent[n_recent & 63] = acc_t;
+                    if n_recent < 64 { n_recent += 1; }
+                    gen_cnt += 1;
+                    if gen_cnt >= max_tokens { break; }
+                } else {
+                    rejected = true;
+                    final_next = corr;
+                    break;
+                }
+                j += 1;
+            }
+            if !rejected && !hit_eos && gen_cnt < max_tokens {
+                // All drafted tokens accepted -> FREE BONUS TOKEN from B-th verify logit!
+                let lg_last: *f32 = ptr_add(s.mtp_verify_logits, n_draft * c.vocab_size);
+                final_next = sample_token(lg_last, c.vocab_size, sc, &recent[0], min(n_recent, 64));
+            }
+
+            // Phase D: Exact Hybrid SSM/PLE Rollback (only when n_kept < B) + MTP KV sync!
+            if n_kept < B {
+                run_state_restore_snapshot(s, pool, nt, n_kept - 1);
+            }
+            if n_kept > 1 {
+                mtp_forward_batch(mw, s, pool, nt, ptr_add(&draft_toks[0], 1), s.mtp_verify_h, n_kept - 1, *pos_io, null, false);
+            }
+            mem_copy(cast(s.mtp_cur_h, *u8), cast(ptr_add(s.mtp_verify_h, (n_kept - 1) * s.mtp_h_dim), *const u8), s.mtp_h_dim * 4);
+            *pos_io += n_kept;
+            if hit_eos { break; }
+            next_tok = final_next;
+        }
+    } else {
+        while gen_cnt < max_tokens && *pos_io < c.max_seq {
+            if next_tok == c.eos_token_id || next_tok == c.eos_token_id2 {
+                // Feed EOS into KV cache so multi-turn history stays exact
+                var eos_arr: [u32; 1];
+                eos_arr[0] = next_tok;
+                transformer_forward_batch(mw, s, pool, nt, &eos_arr[0], 1, *pos_io, false);
+                *pos_io += 1;
+                break;
+            }
+            var plen: u64 = 0;
+            let piece: *const u8 = tok_decode(tok, next_tok, &plen);
+            stdout_write(piece, plen);
+            recent[n_recent & 63] = next_tok;
+            if n_recent < 64 { n_recent += 1; }
+            gen_cnt += 1;
+
+            if gen_cnt >= max_tokens { break; }
+            var cur_arr: [u32; 1];
+            cur_arr[0] = next_tok;
+            transformer_forward_batch(mw, s, pool, nt, &cur_arr[0], 1, *pos_io, true);
+            *pos_io += 1;
+            next_tok = sample_token(s.logits, c.vocab_size, sc, &recent[0], min(n_recent, 64));
+        }
     }
     let dec_ms: f64 = time_now_ms() - t_dec0;
 
@@ -290,15 +419,23 @@ fn run_turn(
     let ms_tok: f64 = dec_ms / cast(dec_steps, f64);
     let bw_gbs: f64 = (calc_active_weight_bytes_gb(mw) * cast(dec_steps, f64)) / (dec_ms * 1e-3);
 
-    printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok, %.1f GB/s)]\n",
-        n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, bw_gbs);
+    if mtp_on && mtp_steps > 0 {
+        let avg_tok: f64 = cast(dec_steps, f64) / cast(mtp_steps, f64);
+        let hit_pct: f64 = select(mtp_drafted_tot > 0, 100.0 * cast(mtp_accepted_tot, f64) / cast(mtp_drafted_tot, f64), 0.0);
+        printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok) | MTP(K=%llu): %.2f tok/step (%.1f%% draft hit, %llu/%llu)]\n",
+            n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, mtp_draft_k, avg_tok, hit_pct, mtp_accepted_tot, mtp_drafted_tot);
+    } else {
+        printf("\n[Prefill: %llu tok %.1f ms (%.1f tok/s) | Decode: %llu tok %.1f ms (%.1f tok/s, %.2f ms/tok, %.1f GB/s)]\n",
+            n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, bw_gbs);
+    }
     fflush(null);
 }
 
 fn print_usage() -> void {
-    printf("lane-llm v0.2 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
+    printf("lane-llm v0.7 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
     printf("Usage:\n");
     printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16]\n");
+    printf("           [--mtp [mtp.gguf]] [--mtp-draft K]\n");
     printf("           [--chat | --bench | --prompt-file <utf8.txt> | \"<prompt>\"]\n");
     printf("           [--max-tokens N] [--ctx N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
 }
@@ -323,6 +460,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var max_tokens: u64 = 160;
     var req_ctx: u64 = 0;
     var req_threads: u64 = 0;
+    var use_mtp: bool = false;
+    var mtp_path: *const u8 = null;
+    var mtp_draft_k: u64 = 4;
     var prompt_explicit: bool = false;
     var sc: SamplerConfig = sampler_default();
 
@@ -332,6 +472,19 @@ fn main(argc: i32, argv: **u8) -> i32 {
         if cstr_eq(a, "-h") || cstr_eq(a, "--help") { print_usage(); return 0; }
         else if cstr_eq(a, "--model") && i + 1 < argc { i += 1; model_dir = argv[i]; }
         else if cstr_eq(a, "--gguf") && i + 1 < argc { i += 1; gguf_path = argv[i]; }
+        else if cstr_eq(a, "--mtp") {
+            use_mtp = true;
+            if i + 1 < argc && cstr_ends_with(argv[i + 1], ".gguf") {
+                i += 1; mtp_path = argv[i];
+            }
+        }
+        else if cstr_eq(a, "--mtp-draft") && i + 1 < argc {
+            i += 1;
+            use_mtp = true;
+            mtp_draft_k = cast(atoi(argv[i]), u64);
+            if mtp_draft_k < 1 { mtp_draft_k = 1; }
+            if mtp_draft_k > MTP_MAX_DRAFT { mtp_draft_k = MTP_MAX_DRAFT; }
+        }
         else if cstr_eq(a, "--tok") && i + 1 < argc { i += 1; tok_override = argv[i]; }
         else if cstr_eq(a, "--system") && i + 1 < argc { i += 1; system_prompt = argv[i]; }
         else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; prompt_explicit = true; }
@@ -401,6 +554,13 @@ fn main(argc: i32, argv: **u8) -> i32 {
         bytebuf_destroy(&st_p); bytebuf_destroy(&cf_p); bytebuf_destroy(&tk_p);
     }
     if req_ctx > 0 { mw.cfg.max_seq = req_ctx; }
+    if mtp_path != null {
+        gguf_load_external_mtp(&mw, mtp_path);
+    }
+    if use_mtp && !mw.mtp.enabled {
+        printf("lane-llm warning: --mtp requested but model has no MTP (blk.%llu) tensors; disabling MTP.\n", mw.cfg.n_layers);
+        use_mtp = false;
+    }
 
     let nt_cpus: u64 = thread_cpu_count();
     let main_wkind: WeightKind = select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind);
@@ -419,20 +579,28 @@ fn main(argc: i32, argv: **u8) -> i32 {
         model_quantize_weights(&mw, WeightKind.Q4_1_LANE, &pool);
         quant_ms = time_now_ms() - tq0;
     }
-    var state: RunState = run_state_create(&mw.cfg, nt);
+    if use_mtp {
+        mtp_prepare_q4_lm_head(&mw, &pool);
+    }
+    var state: RunState = run_state_create(&mw.cfg, nt, use_mtp);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
     let disp_wk: WeightKind = select(mw.layers[0].is_moe, mw.layers[0].moe_gate_exps.kind, select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind));
     if mw.cfg.n_experts > 0 {
-        printf("lane-llm v0.6 | %s %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu HC=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active\n",
+        printf("lane-llm v0.7 | %s %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu HC=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active",
             select(mw.cfg.arch == ArchKind.Qwen4Exp, "Qwen4-MoE", "MoE"),
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.hc_mult, mw.cfg.n_experts, mw.cfg.n_experts_used, mw.cfg.expert_ffn_dim, mw.cfg.vocab_size,
             nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
         );
+        if use_mtp {
+            printf(" | MTP=%s(K=%llu)\n", weight_kind_name(mw.mtp.eh_proj.kind), mtp_draft_k);
+        } else {
+            printf("\n");
+        }
     } else {
-        printf("lane-llm v0.6 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
+        printf("lane-llm v0.7 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
             weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
             mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
             mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
@@ -533,7 +701,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             }
             printf("AI> ");
             fflush(null);
-            run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0);
+            run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0, use_mtp, mtp_draft_k);
             turn += 1;
         }
     } else {
@@ -543,7 +711,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         printf("\n---\n");
         fflush(null);
         var pos: u64 = 0;
-        run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true);
+        run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true, use_mtp, mtp_draft_k);
     }
 
     if prompt_buf != null { free_bytes(prompt_buf); }

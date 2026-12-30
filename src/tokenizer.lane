@@ -5,8 +5,8 @@ import "mmap.lane";
 import "config.lane";
 import "gguf.lane";
 
-const MERGE_HT_SIZE: u64 = 524288;
-const MERGE_HT_MASK: u64 = 524287;
+const MERGE_HT_SIZE: u64 = 1048576;
+const MERGE_HT_MASK: u64 = 1048575;
 
 struct MergeSlot {
     key: u64,
@@ -110,8 +110,8 @@ fn tok_load_ltkn(path: *const u8) -> Tokenizer {
 
 // ==================== GGUF Embedded GPT-2 Byte-Level BPE Loader ====================
 
-const STR_HT_SIZE: u64 = 524288;
-const STR_HT_MASK: u64 = 524287;
+const STR_HT_SIZE: u64 = 1048576;
+const STR_HT_MASK: u64 = 1048575;
 
 struct StrIdSlot {
     ptr: *const u8,

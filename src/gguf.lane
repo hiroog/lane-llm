@@ -237,6 +237,7 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
     let n_kv: u64 = gr_u64(&r);
     var alignment: u64 = 32;
     var has_head_dim: bool = false;
+    var has_rope_dim: bool = false;
 
     // 1. Parse metadata KV pairs
     var ki: u64 = 0;
@@ -250,12 +251,17 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
         } else if gguf_key_eq(kptr, klen, "general.architecture") && vtype == GGUF_TYPE_STRING {
             var sl: u64 = 0;
             let sp: *const u8 = gr_read_str(&r, &sl);
-            if sl == 5 && mem_eq(sp, "qwen3", 5) {
-                mw.cfg.arch = ArchKind.Qwen3; mw.cfg.has_qk_norm = true; mw.cfg.rope_neox = true;
+            if sl == 6 && mem_eq(sp, "qwen35", 6) {
+                mw.cfg.arch = ArchKind.Qwen35;
+                mw.cfg.has_qk_norm = true;
+                mw.cfg.has_gated_attn = true;
+                mw.cfg.rope_neox = true;
+            } else if sl == 5 && mem_eq(sp, "qwen3", 5) {
+                mw.cfg.arch = ArchKind.Qwen3; mw.cfg.has_qk_norm = true; mw.cfg.has_gated_attn = false; mw.cfg.rope_neox = true;
             } else if sl == 5 && mem_eq(sp, "qwen2", 5) {
-                mw.cfg.arch = ArchKind.Qwen2; mw.cfg.has_qk_norm = false; mw.cfg.rope_neox = true;
+                mw.cfg.arch = ArchKind.Qwen2; mw.cfg.has_qk_norm = false; mw.cfg.has_gated_attn = false; mw.cfg.rope_neox = true;
             } else if sl == 5 && mem_eq(sp, "llama", 5) {
-                mw.cfg.arch = ArchKind.Llama; mw.cfg.has_qk_norm = false; mw.cfg.rope_neox = false;
+                mw.cfg.arch = ArchKind.Llama; mw.cfg.has_qk_norm = false; mw.cfg.has_gated_attn = false; mw.cfg.rope_neox = false;
             }
         } else if gguf_key_ends_with(kptr, klen, ".block_count") {
             mw.cfg.n_layers = gr_read_uint_any(&r, vtype);
@@ -268,8 +274,21 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
         } else if gguf_key_ends_with(kptr, klen, ".attention.key_length") {
             mw.cfg.head_dim = gr_read_uint_any(&r, vtype);
             has_head_dim = true;
+        } else if gguf_key_ends_with(kptr, klen, ".rope.dimension_count") {
+            mw.cfg.rope_dim = gr_read_uint_any(&r, vtype);
+            has_rope_dim = true;
         } else if gguf_key_ends_with(kptr, klen, ".feed_forward_length") {
             mw.cfg.ffn_dim = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".ssm.conv_kernel") {
+            mw.cfg.ssm_conv_kernel = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".ssm.state_size") {
+            mw.cfg.ssm_state_size = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".ssm.group_count") {
+            mw.cfg.ssm_n_group = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".ssm.time_step_rank") {
+            mw.cfg.ssm_dt_rank = gr_read_uint_any(&r, vtype);
+        } else if gguf_key_ends_with(kptr, klen, ".ssm.inner_size") {
+            mw.cfg.ssm_d_inner = gr_read_uint_any(&r, vtype);
         } else if gguf_key_ends_with(kptr, klen, ".rope.freq_base") {
             mw.cfg.rope_theta = gr_read_float_any(&r, vtype);
         } else if gguf_key_ends_with(kptr, klen, ".attention.layer_norm_rms_epsilon") {
@@ -315,8 +334,16 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
     if !has_head_dim && mw.cfg.n_heads > 0 {
         mw.cfg.head_dim = mw.cfg.dim / mw.cfg.n_heads;
     }
+    if !has_rope_dim {
+        mw.cfg.rope_dim = mw.cfg.head_dim;
+    }
     mw.cfg.q_dim = mw.cfg.n_heads * mw.cfg.head_dim;
     mw.cfg.kv_dim = mw.cfg.n_kv_heads * mw.cfg.head_dim;
+    if mw.cfg.ssm_dt_rank > 0 {
+        mw.cfg.ssm_key_dim = mw.cfg.ssm_n_group * mw.cfg.ssm_state_size;
+        mw.cfg.ssm_qkv_dim = 2 * mw.cfg.ssm_key_dim + mw.cfg.ssm_d_inner;
+        mw.cfg.ssm_head_v_dim = mw.cfg.ssm_d_inner / mw.cfg.ssm_dt_rank;
+    }
 
     // 2. Parse tensor table
     let entries: *GgufTensorEntry = cast(alloc_aligned64(n_tensors * sizeof(GgufTensorEntry)), *GgufTensorEntry);
@@ -367,48 +394,102 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
     mw.layers = cast(alloc_aligned64(cfg.n_layers * sizeof(LayerWeights)), *LayerWeights);
     mem_zero(cast(mw.layers, *u8), cfg.n_layers * sizeof(LayerWeights));
 
+    var attn_cnt: u64 = 0;
+    var ssm_cnt: u64 = 0;
     var l: u64 = 0;
     while l < cfg.n_layers {
         var n_in: ByteBuf = gguf_layer_name(l, "attn_norm.weight");
         var n_po: ByteBuf = gguf_layer_name(l, "ffn_norm.weight");
-        var n_wq: ByteBuf = gguf_layer_name(l, "attn_q.weight");
-        var n_wk: ByteBuf = gguf_layer_name(l, "attn_k.weight");
-        var n_wv: ByteBuf = gguf_layer_name(l, "attn_v.weight");
-        var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
+        var n_po2: ByteBuf = gguf_layer_name(l, "post_attention_norm.weight");
         var n_wg: ByteBuf = gguf_layer_name(l, "ffn_gate.weight");
         var n_wu: ByteBuf = gguf_layer_name(l, "ffn_up.weight");
         var n_wd: ByteBuf = gguf_layer_name(l, "ffn_down.weight");
 
         mw.layers[l].input_norm = gguf_bind_norm(entries, n_tensors, data_base, n_in.data, cfg.dim);
-        mw.layers[l].post_norm  = gguf_bind_norm(entries, n_tensors, data_base, n_po.data, cfg.dim);
-        mw.layers[l].wq         = gguf_bind_mat(entries, n_tensors, data_base, n_wq.data, cfg.q_dim, cfg.dim);
-        mw.layers[l].wk         = gguf_bind_mat(entries, n_tensors, data_base, n_wk.data, cfg.kv_dim, cfg.dim);
-        mw.layers[l].wv         = gguf_bind_mat(entries, n_tensors, data_base, n_wv.data, cfg.kv_dim, cfg.dim);
-        mw.layers[l].wo         = gguf_bind_mat(entries, n_tensors, data_base, n_wo.data, cfg.dim, cfg.q_dim);
-        mw.layers[l].w_gate     = gguf_bind_mat(entries, n_tensors, data_base, n_wg.data, cfg.ffn_dim, cfg.dim);
-        mw.layers[l].w_up       = gguf_bind_mat(entries, n_tensors, data_base, n_wu.data, cfg.ffn_dim, cfg.dim);
-        mw.layers[l].w_down     = gguf_bind_mat(entries, n_tensors, data_base, n_wd.data, cfg.dim, cfg.ffn_dim);
-
-        if cfg.has_qk_norm {
-            var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
-            var n_kn: ByteBuf = gguf_layer_name(l, "attn_k_norm.weight");
-            var qok: bool = false;
-            let qte: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, n_qn.data, &qok);
-            if qok {
-                mw.layers[l].q_norm = NormVec { kind: ggml_to_weight_kind(qte.ggml_type), data: ptr_add(data_base, qte.offset), len: cfg.head_dim };
-                mw.layers[l].k_norm = gguf_bind_norm(entries, n_tensors, data_base, n_kn.data, cfg.head_dim);
-            } else {
-                mw.cfg.has_qk_norm = false;
-            }
-            bytebuf_destroy(&n_qn);
-            bytebuf_destroy(&n_kn);
+        var pok: bool = false;
+        let pte: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, n_po.data, &pok);
+        if pok {
+            mw.layers[l].post_norm = NormVec { kind: ggml_to_weight_kind(pte.ggml_type), data: ptr_add(data_base, pte.offset), len: cfg.dim };
+        } else {
+            mw.layers[l].post_norm = gguf_bind_norm(entries, n_tensors, data_base, n_po2.data, cfg.dim);
         }
 
-        bytebuf_destroy(&n_in); bytebuf_destroy(&n_po);
-        bytebuf_destroy(&n_wq); bytebuf_destroy(&n_wk); bytebuf_destroy(&n_wv); bytebuf_destroy(&n_wo);
+        // Detect whether this layer is a Gated DeltaNet SSM layer (`blk.L.ssm_out.weight`) or Full Attention
+        var n_so: ByteBuf = gguf_layer_name(l, "ssm_out.weight");
+        var is_ssm: bool = false;
+        let _so_probe: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, n_so.data, &is_ssm);
+
+        if is_ssm {
+            mw.layers[l].is_ssm = true;
+            mw.layers[l].cache_idx = ssm_cnt;
+            ssm_cnt += 1;
+            var n_sqkv: ByteBuf = gguf_layer_name(l, "attn_qkv.weight");
+            var n_sg: ByteBuf   = gguf_layer_name(l, "attn_gate.weight");
+            var n_sa: ByteBuf   = gguf_layer_name(l, "ssm_alpha.weight");
+            var n_sb: ByteBuf   = gguf_layer_name(l, "ssm_beta.weight");
+            var n_sc: ByteBuf   = gguf_layer_name(l, "ssm_conv1d.weight");
+            var n_sA: ByteBuf   = gguf_layer_name(l, "ssm_a");
+            var n_sdt: ByteBuf  = gguf_layer_name(l, "ssm_dt.bias");
+            var n_sn: ByteBuf   = gguf_layer_name(l, "ssm_norm.weight");
+
+            mw.layers[l].ssm_qkv     = gguf_bind_mat(entries, n_tensors, data_base, n_sqkv.data, cfg.ssm_qkv_dim, cfg.dim);
+            mw.layers[l].ssm_gate    = gguf_bind_mat(entries, n_tensors, data_base, n_sg.data,   cfg.ssm_d_inner, cfg.dim);
+            mw.layers[l].ssm_alpha   = gguf_bind_mat(entries, n_tensors, data_base, n_sa.data,   cfg.ssm_dt_rank, cfg.dim);
+            mw.layers[l].ssm_beta    = gguf_bind_mat(entries, n_tensors, data_base, n_sb.data,   cfg.ssm_dt_rank, cfg.dim);
+            mw.layers[l].ssm_conv1d  = gguf_bind_norm(entries, n_tensors, data_base, n_sc.data,  cfg.ssm_qkv_dim * cfg.ssm_conv_kernel);
+            mw.layers[l].ssm_a       = gguf_bind_norm(entries, n_tensors, data_base, n_sA.data,  cfg.ssm_dt_rank);
+            mw.layers[l].ssm_dt_bias = gguf_bind_norm(entries, n_tensors, data_base, n_sdt.data, cfg.ssm_dt_rank);
+            mw.layers[l].ssm_norm    = gguf_bind_norm(entries, n_tensors, data_base, n_sn.data,  cfg.ssm_head_v_dim);
+            mw.layers[l].ssm_out     = gguf_bind_mat(entries, n_tensors, data_base, n_so.data,   cfg.dim, cfg.ssm_d_inner);
+
+            bytebuf_destroy(&n_sqkv); bytebuf_destroy(&n_sg);
+            bytebuf_destroy(&n_sa); bytebuf_destroy(&n_sb);
+            bytebuf_destroy(&n_sc); bytebuf_destroy(&n_sA);
+            bytebuf_destroy(&n_sdt); bytebuf_destroy(&n_sn);
+        } else {
+            mw.layers[l].is_ssm = false;
+            mw.layers[l].cache_idx = attn_cnt;
+            attn_cnt += 1;
+            var n_wq: ByteBuf = gguf_layer_name(l, "attn_q.weight");
+            var n_wk: ByteBuf = gguf_layer_name(l, "attn_k.weight");
+            var n_wv: ByteBuf = gguf_layer_name(l, "attn_v.weight");
+            var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
+
+            let q_rows: u64 = select(cfg.has_gated_attn, cfg.q_dim * 2, cfg.q_dim);
+            mw.layers[l].wq = gguf_bind_mat(entries, n_tensors, data_base, n_wq.data, q_rows, cfg.dim);
+            mw.layers[l].wk = gguf_bind_mat(entries, n_tensors, data_base, n_wk.data, cfg.kv_dim, cfg.dim);
+            mw.layers[l].wv = gguf_bind_mat(entries, n_tensors, data_base, n_wv.data, cfg.kv_dim, cfg.dim);
+            mw.layers[l].wo = gguf_bind_mat(entries, n_tensors, data_base, n_wo.data, cfg.dim, cfg.q_dim);
+
+            if cfg.has_qk_norm {
+                var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
+                var n_kn: ByteBuf = gguf_layer_name(l, "attn_k_norm.weight");
+                var qok: bool = false;
+                let qte: GgufTensorEntry = gguf_find_tensor(entries, n_tensors, n_qn.data, &qok);
+                if qok {
+                    mw.layers[l].q_norm = NormVec { kind: ggml_to_weight_kind(qte.ggml_type), data: ptr_add(data_base, qte.offset), len: cfg.head_dim };
+                    mw.layers[l].k_norm = gguf_bind_norm(entries, n_tensors, data_base, n_kn.data, cfg.head_dim);
+                } else {
+                    mw.cfg.has_qk_norm = false;
+                }
+                bytebuf_destroy(&n_qn);
+                bytebuf_destroy(&n_kn);
+            }
+            bytebuf_destroy(&n_wq); bytebuf_destroy(&n_wk);
+            bytebuf_destroy(&n_wv); bytebuf_destroy(&n_wo);
+        }
+
+        mw.layers[l].w_gate = gguf_bind_mat(entries, n_tensors, data_base, n_wg.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_up   = gguf_bind_mat(entries, n_tensors, data_base, n_wu.data, cfg.ffn_dim, cfg.dim);
+        mw.layers[l].w_down = gguf_bind_mat(entries, n_tensors, data_base, n_wd.data, cfg.dim, cfg.ffn_dim);
+
+        bytebuf_destroy(&n_in); bytebuf_destroy(&n_po); bytebuf_destroy(&n_po2);
+        bytebuf_destroy(&n_so);
         bytebuf_destroy(&n_wg); bytebuf_destroy(&n_wu); bytebuf_destroy(&n_wd);
         l += 1;
     }
+    mw.cfg.n_attn_layers = attn_cnt;
+    mw.cfg.n_ssm_layers = ssm_cnt;
 
     free_aligned64(cast(entries, *u8));
     return mw;

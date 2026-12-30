@@ -142,7 +142,7 @@ fn append_user_turn(
     tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
     out_ids[cnt] = cfg.im_start_id; cnt += 1;
     tok_encode(tok, "assistant\n", 10, out_ids, &cnt, max_out);
-    if cfg.arch == ArchKind.Qwen3 && !enable_think {
+    if (cfg.arch == ArchKind.Qwen3 || cfg.arch == ArchKind.Qwen35) && !enable_think {
         out_ids[cnt] = cfg.think_open_id; cnt += 1;
         tok_encode(tok, "\n\n", 2, out_ids, &cnt, max_out);
         out_ids[cnt] = cfg.think_close_id; cnt += 1;
@@ -157,11 +157,21 @@ fn calc_active_weight_bytes_gb(mw: *const ModelWeights) -> f64 {
     var l: u64 = 0;
     while l < c.n_layers {
         let lw: *const LayerWeights = &mw.layers[l];
+        if lw.is_ssm {
+            total +=
+                mat_storage_bytes(lw.ssm_qkv.kind, lw.ssm_qkv.rows, lw.ssm_qkv.cols) +
+                mat_storage_bytes(lw.ssm_gate.kind, lw.ssm_gate.rows, lw.ssm_gate.cols) +
+                mat_storage_bytes(lw.ssm_alpha.kind, lw.ssm_alpha.rows, lw.ssm_alpha.cols) +
+                mat_storage_bytes(lw.ssm_beta.kind, lw.ssm_beta.rows, lw.ssm_beta.cols) +
+                mat_storage_bytes(lw.ssm_out.kind, lw.ssm_out.rows, lw.ssm_out.cols);
+        } else {
+            total +=
+                mat_storage_bytes(lw.wq.kind, lw.wq.rows, lw.wq.cols) +
+                mat_storage_bytes(lw.wk.kind, lw.wk.rows, lw.wk.cols) +
+                mat_storage_bytes(lw.wv.kind, lw.wv.rows, lw.wv.cols) +
+                mat_storage_bytes(lw.wo.kind, lw.wo.rows, lw.wo.cols);
+        }
         total +=
-            mat_storage_bytes(lw.wq.kind, lw.wq.rows, lw.wq.cols) +
-            mat_storage_bytes(lw.wk.kind, lw.wk.rows, lw.wk.cols) +
-            mat_storage_bytes(lw.wv.kind, lw.wv.rows, lw.wv.cols) +
-            mat_storage_bytes(lw.wo.kind, lw.wo.rows, lw.wo.cols) +
             mat_storage_bytes(lw.w_gate.kind, lw.w_gate.rows, lw.w_gate.cols) +
             mat_storage_bytes(lw.w_up.kind, lw.w_up.rows, lw.w_up.cols) +
             mat_storage_bytes(lw.w_down.kind, lw.w_down.rows, lw.w_down.cols);
@@ -199,7 +209,8 @@ fn run_turn(
     let n_prompt: u64 = append_user_turn(c, tok, system_prompt, user_text, enable_think, is_first, &prompt_ids[0], 2048);
 
     if *pos_io + n_prompt + 4 >= c.max_seq {
-        printf("\n[context full — resetting KV cache]\n");
+        printf("\n[context full — resetting KV/SSM cache]\n");
+        run_state_reset_recurrent(s);
         *pos_io = 0;
     }
 
@@ -360,7 +371,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
     if req_ctx > 0 { mw.cfg.max_seq = req_ctx; }
 
     let nt_cpus: u64 = thread_cpu_count();
-    let is_q4_like: bool = (quant_mode == 2 || mw.layers[0].wq.kind == WeightKind.GGUF_Q4_K || mw.layers[0].wq.kind == WeightKind.GGUF_Q5_K);
+    let main_wkind: WeightKind = select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind);
+    let is_q4_like: bool = (quant_mode == 2 || main_wkind == WeightKind.GGUF_Q4_K || main_wkind == WeightKind.GGUF_Q5_K || main_wkind == WeightKind.GGUF_Q6_K);
     let nt_def: u64 = select(is_q4_like, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
     let nt: u64 = select(req_threads > 0, req_threads, nt_def);
     var pool: ThreadPool = thread_pool_create(nt);
@@ -378,10 +390,12 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var state: RunState = run_state_create(&mw.cfg);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
-    printf("lane-llm v0.2 | %s/%s | L=%llu D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms (quant %.1f ms) | %.1f MB\n",
-        weight_kind_name(mw.layers[0].wq.kind), weight_kind_name(mw.lm_head.kind),
-        mw.cfg.n_layers, mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
-        nt, total_load_ms, quant_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
+    let disp_wk: WeightKind = select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind);
+    printf("lane-llm v0.3 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
+        weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
+        mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
+        mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
+        nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
     );
     fflush(null);
 
@@ -471,7 +485,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
             if cstr_eq(&line[0], "/quit") || cstr_eq(&line[0], "exit") { break; }
             if cstr_eq(&line[0], "/clear") {
                 pos = 0; turn = 0;
-                printf("[KV cache cleared]\n");
+                run_state_reset_recurrent(&state);
+                printf("[KV/SSM cache cleared]\n");
                 continue;
             }
             printf("AI> ");

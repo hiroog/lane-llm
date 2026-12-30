@@ -23,6 +23,7 @@ enum ArchKind: u8 {
     Qwen3 = 0,
     Qwen2 = 1,
     Llama = 2,
+    Qwen35 = 3,
 }
 
 struct WeightMat {
@@ -46,6 +47,7 @@ struct ModelConfig {
     n_heads: u64,
     n_kv_heads: u64,
     head_dim: u64,
+    rope_dim: u64,  // rotary dims per head (== head_dim for full RoPE, 64 for Qwen3.5 partial RoPE)
     q_dim: u64,     // n_heads * head_dim
     kv_dim: u64,    // n_kv_heads * head_dim
     ffn_dim: u64,
@@ -53,8 +55,20 @@ struct ModelConfig {
     rms_eps: f32,
     rope_theta: f32,
     has_qk_norm: bool,
-    rope_neox: bool, // true for Qwen2/Qwen3 (split-half), false for LLaMA (interleaved)
+    has_gated_attn: bool, // true for Qwen3.5 full-attn layers (attn_q outputs interleaved [Q, gate])
+    rope_neox: bool, // true for Qwen2/Qwen3/Qwen3.5 (split-half), false for LLaMA (interleaved)
     tie_embeddings: bool,
+    // Qwen3.5 / Gated DeltaNet hybrid SSM hyperparameters
+    n_attn_layers: u64,
+    n_ssm_layers: u64,
+    ssm_conv_kernel: u64, // d_conv (4)
+    ssm_state_size: u64,  // head_k_dim (128)
+    ssm_n_group: u64,     // num_k_heads (16)
+    ssm_dt_rank: u64,     // num_v_heads (16 or 32)
+    ssm_d_inner: u64,     // num_v_heads * head_v_dim (2048 or 4096)
+    ssm_key_dim: u64,     // ssm_n_group * ssm_state_size (2048)
+    ssm_qkv_dim: u64,     // 2 * ssm_key_dim + ssm_d_inner (6144 or 8192)
+    ssm_head_v_dim: u64,  // ssm_d_inner / ssm_dt_rank (128)
     bos_token_id: u32,
     eos_token_id: u32,
     eos_token_id2: u32,
@@ -64,14 +78,28 @@ struct ModelConfig {
 }
 
 struct LayerWeights {
+    is_ssm: bool,      // true = Gated DeltaNet linear attn; false = Full GQA Attention
+    cache_idx: u64,    // index into KV cache (if !is_ssm) OR SSM state cache (if is_ssm)
     input_norm: NormVec,
     post_norm: NormVec,
+    // Full-Attention weights
     q_norm: NormVec,
     k_norm: NormVec,
     wq: WeightMat,
     wk: WeightMat,
     wv: WeightMat,
     wo: WeightMat,
+    // Gated DeltaNet SSM weights (when is_ssm == true)
+    ssm_qkv: WeightMat,    // [ssm_qkv_dim, dim]
+    ssm_gate: WeightMat,   // [ssm_d_inner, dim]
+    ssm_alpha: WeightMat,  // [ssm_dt_rank, dim]
+    ssm_beta: WeightMat,   // [ssm_dt_rank, dim]
+    ssm_conv1d: NormVec,   // [ssm_qkv_dim * ssm_conv_kernel] (F32)
+    ssm_a: NormVec,        // [ssm_dt_rank] (F32, negative -exp(A_log))
+    ssm_dt_bias: NormVec,  // [ssm_dt_rank] (F32)
+    ssm_norm: NormVec,     // [ssm_head_v_dim] (F32)
+    ssm_out: WeightMat,    // [dim, ssm_d_inner]
+    // Dense SwiGLU FFN weights
     w_gate: WeightMat,
     w_up: WeightMat,
     w_down: WeightMat,
@@ -98,6 +126,7 @@ fn config_default_qwen3() -> ModelConfig {
     c.n_heads = 16;
     c.n_kv_heads = 8;
     c.head_dim = 128;
+    c.rope_dim = 128;
     c.q_dim = 2048;
     c.kv_dim = 1024;
     c.ffn_dim = 3072;
@@ -105,8 +134,11 @@ fn config_default_qwen3() -> ModelConfig {
     c.rms_eps = 1e-6;
     c.rope_theta = 1000000.0;
     c.has_qk_norm = true;
+    c.has_gated_attn = false;
     c.rope_neox = true;
     c.tie_embeddings = true;
+    c.n_attn_layers = 28;
+    c.n_ssm_layers = 0;
     c.bos_token_id = 151643;
     c.eos_token_id = 151645;
     c.eos_token_id2 = 151643;
@@ -217,6 +249,9 @@ fn config_load_json(path: *const u8) -> ModelConfig {
     v = json_find_u64(buf, flen, "intermediate_size", &ok); if ok { cfg.ffn_dim = v; }
     v = json_find_u64(buf, flen, "head_dim", &ok);
     if ok { cfg.head_dim = v; } else { cfg.head_dim = cfg.dim / cfg.n_heads; }
+    cfg.rope_dim = cfg.head_dim;
+    cfg.n_attn_layers = cfg.n_layers;
+    cfg.n_ssm_layers = 0;
     cfg.q_dim = cfg.n_heads * cfg.head_dim;
     cfg.kv_dim = cfg.n_kv_heads * cfg.head_dim;
 

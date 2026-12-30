@@ -123,6 +123,8 @@ fn safetensors_load_model(model_path: *const u8, cfg_path: *const u8) -> ModelWe
         var n_wu: ByteBuf = st_layer_name(l, "mlp.up_proj.weight");
         var n_wd: ByteBuf = st_layer_name(l, "mlp.down_proj.weight");
 
+        mw.layers[l].is_ssm     = false;
+        mw.layers[l].cache_idx  = l;
         mw.layers[l].input_norm = st_require_norm(&mw.mf, n_in.data, cfg.dim);
         mw.layers[l].post_norm  = st_require_norm(&mw.mf, n_po.data, cfg.dim);
         mw.layers[l].wq         = st_require_mat(&mw.mf, n_wq.data, cfg.q_dim, cfg.dim);

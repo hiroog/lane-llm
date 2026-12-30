@@ -142,7 +142,7 @@ fn append_user_turn(
     tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
     out_ids[cnt] = cfg.im_start_id; cnt += 1;
     tok_encode(tok, "assistant\n", 10, out_ids, &cnt, max_out);
-    if (cfg.arch == ArchKind.Qwen3 || cfg.arch == ArchKind.Qwen35) && !enable_think {
+    if (cfg.arch == ArchKind.Qwen3 || cfg.arch == ArchKind.Qwen35 || cfg.arch == ArchKind.Qwen35Moe) && !enable_think {
         out_ids[cnt] = cfg.think_open_id; cnt += 1;
         tok_encode(tok, "\n\n", 2, out_ids, &cnt, max_out);
         out_ids[cnt] = cfg.think_close_id; cnt += 1;
@@ -171,10 +171,21 @@ fn calc_active_weight_bytes_gb(mw: *const ModelWeights) -> f64 {
                 mat_storage_bytes(lw.wv.kind, lw.wv.rows, lw.wv.cols) +
                 mat_storage_bytes(lw.wo.kind, lw.wo.rows, lw.wo.cols);
         }
-        total +=
-            mat_storage_bytes(lw.w_gate.kind, lw.w_gate.rows, lw.w_gate.cols) +
-            mat_storage_bytes(lw.w_up.kind, lw.w_up.rows, lw.w_up.cols) +
-            mat_storage_bytes(lw.w_down.kind, lw.w_down.rows, lw.w_down.cols);
+        if lw.is_moe {
+            total += mat_storage_bytes(lw.moe_router.kind, lw.moe_router.rows, lw.moe_router.cols);
+            total += c.n_experts_used * (lw.moe_gate_stride + lw.moe_up_stride + lw.moe_down_stride);
+            if lw.has_shared_exp {
+                total +=
+                    mat_storage_bytes(lw.moe_sh_gate.kind, lw.moe_sh_gate.rows, lw.moe_sh_gate.cols) +
+                    mat_storage_bytes(lw.moe_sh_up.kind, lw.moe_sh_up.rows, lw.moe_sh_up.cols) +
+                    mat_storage_bytes(lw.moe_sh_down.kind, lw.moe_sh_down.rows, lw.moe_sh_down.cols);
+            }
+        } else {
+            total +=
+                mat_storage_bytes(lw.w_gate.kind, lw.w_gate.rows, lw.w_gate.cols) +
+                mat_storage_bytes(lw.w_up.kind, lw.w_up.rows, lw.w_up.cols) +
+                mat_storage_bytes(lw.w_down.kind, lw.w_down.rows, lw.w_down.cols);
+        }
         l += 1;
     }
     total += mat_storage_bytes(mw.lm_head.kind, mw.lm_head.rows, mw.lm_head.cols);
@@ -372,7 +383,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
 
     let nt_cpus: u64 = thread_cpu_count();
     let main_wkind: WeightKind = select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind);
-    let is_q4_like: bool = (quant_mode == 2 || main_wkind == WeightKind.GGUF_Q4_K || main_wkind == WeightKind.GGUF_Q5_K || main_wkind == WeightKind.GGUF_Q6_K);
+    let is_q4_like: bool = (quant_mode == 2 || mw.layers[0].is_moe || main_wkind == WeightKind.GGUF_Q4_K || main_wkind == WeightKind.GGUF_Q5_K || main_wkind == WeightKind.GGUF_Q6_K);
     let nt_def: u64 = select(is_q4_like, select(nt_cpus >= 12, 12, nt_cpus), max(nt_cpus >> 1, 1));
     let nt: u64 = select(req_threads > 0, req_threads, nt_def);
     var pool: ThreadPool = thread_pool_create(nt);
@@ -390,13 +401,22 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var state: RunState = run_state_create(&mw.cfg);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
-    let disp_wk: WeightKind = select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind);
-    printf("lane-llm v0.3 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
-        weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
-        mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
-        mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
-        nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
-    );
+    let disp_wk: WeightKind = select(mw.layers[0].is_moe, mw.layers[0].moe_gate_exps.kind, select(mw.layers[0].is_ssm, mw.layers[0].ssm_qkv.kind, mw.layers[0].wq.kind));
+    if mw.cfg.n_experts > 0 {
+        printf("lane-llm v0.4 | MoE %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu E=%llu(top%llu)x%llu V=%llu | %lluT | init %.1f ms | %.1f MB active\n",
+            weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
+            mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
+            mw.cfg.dim, mw.cfg.n_experts, mw.cfg.n_experts_used, mw.cfg.expert_ffn_dim, mw.cfg.vocab_size,
+            nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
+        );
+    } else {
+        printf("lane-llm v0.4 | %s/%s | L=%llu(SSM=%llu,Attn=%llu) D=%llu H=%llu/%llu FFN=%llu V=%llu | %lluT | init %.1f ms | %.1f MB\n",
+            weight_kind_name(disp_wk), weight_kind_name(mw.lm_head.kind),
+            mw.cfg.n_layers, mw.cfg.n_ssm_layers, mw.cfg.n_attn_layers,
+            mw.cfg.dim, mw.cfg.n_heads, mw.cfg.n_kv_heads, mw.cfg.ffn_dim, mw.cfg.vocab_size,
+            nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
+        );
+    }
     fflush(null);
 
     if gguf_info_only {

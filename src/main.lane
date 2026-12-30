@@ -121,11 +121,18 @@ fn stdin_read_utf8_line(out_buf: *u8, max_bytes: u64) -> i64 {
 
 fn append_user_turn(
     cfg: *const ModelConfig, tok: *const Tokenizer,
+    system_prompt: *const u8,
     user_text: *const u8, enable_think: bool, is_first_turn: bool,
     out_ids: *u32, max_out: u64,
 ) -> u64 {
     var cnt: u64 = 0;
-    if !is_first_turn {
+    if is_first_turn && system_prompt != null && cstr_len(system_prompt) > 0 {
+        out_ids[cnt] = cfg.im_start_id; cnt += 1;
+        tok_encode(tok, "system\n", 7, out_ids, &cnt, max_out);
+        tok_encode(tok, system_prompt, cstr_len(system_prompt), out_ids, &cnt, max_out);
+        out_ids[cnt] = cfg.eos_token_id; cnt += 1;
+        tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
+    } else if !is_first_turn {
         tok_encode(tok, "\n", 1, out_ids, &cnt, max_out);
     }
     out_ids[cnt] = cfg.im_start_id; cnt += 1;
@@ -175,12 +182,13 @@ fn weight_kind_name(k: WeightKind) -> *const u8 {
 fn run_turn(
     mw: *const ModelWeights, tok: *const Tokenizer, s: *RunState,
     pool: *ThreadPool, nt: u64, sc: *SamplerConfig,
+    system_prompt: *const u8,
     user_text: *const u8, enable_think: bool, max_tokens: u64,
     pos_io: *u64, is_first: bool,
 ) -> void {
     let c: *const ModelConfig = &mw.cfg;
     var prompt_ids: [u32; 2048];
-    let n_prompt: u64 = append_user_turn(c, tok, user_text, enable_think, is_first, &prompt_ids[0], 2048);
+    let n_prompt: u64 = append_user_turn(c, tok, system_prompt, user_text, enable_think, is_first, &prompt_ids[0], 2048);
 
     if *pos_io + n_prompt + 4 >= c.max_seq {
         printf("\n[context full — resetting KV cache]\n");
@@ -252,12 +260,15 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var tok_override: *const u8 = null;
     var prompt_file: *const u8 = null;
     var prompt: *const u8 = "日本の四季の魅力について、3つのポイントで簡潔に教えてください。";
+    var system_prompt: *const u8 = null;
     var prompt_buf: *u8 = null;
     var quant_mode: u32 = 0; // 0=native/bf16, 1=q8, 2=q4
     var chat_mode: bool = false;
     var bench_mode: bool = false;
     var gguf_info_only: bool = false;
     var enable_think: bool = false;
+    var temp_set: bool = false;
+    var seed_set: bool = false;
     var max_tokens: u64 = 160;
     var req_threads: u64 = 0;
     var sc: SamplerConfig = sampler_default();
@@ -269,12 +280,13 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_eq(a, "--model") && i + 1 < argc { i += 1; model_dir = argv[i]; }
         else if cstr_eq(a, "--gguf") && i + 1 < argc { i += 1; gguf_path = argv[i]; }
         else if cstr_eq(a, "--tok") && i + 1 < argc { i += 1; tok_override = argv[i]; }
+        else if cstr_eq(a, "--system") && i + 1 < argc { i += 1; system_prompt = argv[i]; }
         else if cstr_eq(a, "--prompt-file") && i + 1 < argc { i += 1; prompt_file = argv[i]; }
         else if cstr_eq(a, "--max-tokens") && i + 1 < argc { i += 1; max_tokens = cast(atoi(argv[i]), u64); }
-        else if cstr_eq(a, "--temp") && i + 1 < argc { i += 1; sc.temp = cast(atof(argv[i]), f32); }
+        else if cstr_eq(a, "--temp") && i + 1 < argc { i += 1; sc.temp = cast(atof(argv[i]), f32); temp_set = true; }
         else if cstr_eq(a, "--top-p") && i + 1 < argc { i += 1; sc.top_p = cast(atof(argv[i]), f32); }
         else if cstr_eq(a, "--threads") && i + 1 < argc { i += 1; req_threads = cast(atoi(argv[i]), u64); }
-        else if cstr_eq(a, "--seed") && i + 1 < argc { i += 1; sc.rng = cast(atoi(argv[i]), u32); }
+        else if cstr_eq(a, "--seed") && i + 1 < argc { i += 1; sc.rng = cast(atoi(argv[i]), u32); seed_set = true; }
         else if cstr_eq(a, "--q4") { quant_mode = 2; }
         else if cstr_eq(a, "--q8") { quant_mode = 1; }
         else if cstr_eq(a, "--bf16") { quant_mode = 0; }
@@ -286,6 +298,19 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_ends_with(a, ".gguf") { gguf_path = a; }
         else { prompt = a; }
         i += 1;
+    }
+
+    // In --chat mode, enable natural sampling (temp=0.7, top_p=0.9, rep_penalty=1.12, time-based RNG)
+    // and a clean system prompt so small models don't get stuck in greedy echo loops!
+    if chat_mode {
+        if !temp_set { sc.temp = 0.7; sc.top_p = 0.9; sc.rep_penalty = 1.12; }
+        if !seed_set {
+            let ns: u64 = cast(time_now_ms() * 1000.0, u64);
+            sc.rng = cast((ns ^ (ns >> 17)) | 1, u32);
+        }
+        if system_prompt == null {
+            system_prompt = "あなたは親切で自然な日本語で答えるAIアシスタントです。相手の言葉をそのまま繰り返さず、簡潔かつ分かりやすく返答してください。";
+        }
     }
 
     if prompt_file != null {
@@ -404,7 +429,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             }
             printf("AI> ");
             fflush(null);
-            run_turn(&mw, &tok, &state, &pool, nt, &sc, &line[0], enable_think, max_tokens, &pos, turn == 0);
+            run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0);
             turn += 1;
         }
     } else {
@@ -414,7 +439,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         printf("\n---\n");
         fflush(null);
         var pos: u64 = 0;
-        run_turn(&mw, &tok, &state, &pool, nt, &sc, prompt, enable_think, max_tokens, &pos, true);
+        run_turn(&mw, &tok, &state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true);
     }
 
     if prompt_buf != null { free_bytes(prompt_buf); }

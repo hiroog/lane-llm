@@ -1,8 +1,8 @@
-# lane-llm (v0.8)
+# lane-llm (v0.9)
 
-**100% Pure-Lane High-Performance Local LLM Inference Engine** — zero Python runtime, zero C++, zero external ML dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](../lane) compiler in **3.6 seconds**.
+**100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](../lane) compiler in **3.8 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, with **both Native MTP (`blk.40`) AND DFlash2 Block-Diffusion Speculative Decoding**, breaking through the DDR5 memory-bandwidth wall (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5)!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -43,13 +43,22 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
    - **DFlash2 Block-Diffusion (`--dflash <dflash.gguf>`)**: 5-layer dense drafter (`dflash-Qwen4-35B-A3B-Q8_0.gguf`) with target-layer feature tapping (`[20,24,28,32,36]`), <1 ms KV injection, pre/post local dynamic depthwise convolutions, rank-256 predecessor/successor candidate selector lattice walk, and `p_min` early-stop (`--dflash-pmin`).
    - **Exact Hybrid State Rollback**: Parallel 12-thread snapshots of Gated DeltaNet `ssm_h_state`, `ssm_conv_state`, PLE `ple_conv_state`, and token history for 100% lossless greedy & Leviathan rejection sampling (including multi-turn `--chat`).
 
+4. **Built-in OpenAI-Compatible HTTP/1.1 + SSE Server & Web UI (`v0.9`)**:
+   - Zero-dependency Winsock2 (`-l ws2_32`) / POSIX sockets server (`--serve [--port 8080] [--host 0.0.0.0]`).
+   - Full `POST /v1/chat/completions` (`stream: true` UTF-8-safe SSE & JSON), `GET /v1/models`, `GET /health`, CORS headers, and **multi-turn KV/SSM/MTP Prefix Cache** (reuses cached prefix tokens automatically across turns!).
+   - Built-in dark-mode Web Chat UI at `http://127.0.0.1:8080/` with live SSE streaming, `<think>` accordion, code blocks, and real-time `tok/s` meter.
+
 ## Quick Start (Windows)
 
 ```powershell
-# Build with standalone zero-Python lanec (Zen 5 AVX-512 + BF16)
-.\bin\lanec.exe build src\main.lane --std-dir ..\lane\std --march znver5 -o bin\lane-llm.exe
+# Build with standalone zero-Python lanec (Zen 5 AVX-512 + BF16 + Winsock2)
+.\build.cmd
 
-# Qwen4-35B-A3B + Built-in MTP (fastest on CPU — up to 23.4 tok/s!)
+# Launch OpenAI-compatible API Server + Built-in Web Chat UI with Qwen4-35B-A3B + MTP!
+.\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 12 --serve --port 8080
+# -> Open http://127.0.0.1:8080/ in your browser, OR connect Open WebUI / Cline / OpenAI SDK to http://127.0.0.1:8080/v1!
+
+# Qwen4-35B-A3B + Built-in MTP CLI Chat (fastest on CPU — up to 24.0 tok/s!)
 .\bin\lane-llm.exe --gguf C:\Users\agent6rou\agproject\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 12 --chat
 
 # Qwen4-35B-A3B + DFlash2 Block-Diffusion Drafter (53 ms startup, 1-pass 8-tok draft!)

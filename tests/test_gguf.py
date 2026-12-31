@@ -416,26 +416,33 @@ def test_on_the_fly_quant(exe: Path, td: Path) -> None:
     print("PASS --q8/--q4    | refused with a message for already quantized weights")
 
 
-def test_gpt2_bpe(exe: Path, td: Path) -> None:
+def run_bpe(exe: Path, td: Path, text: str) -> tuple[list[int], str]:
+    """Token ids of `text`, and the text they decode to."""
     pfile = td / "bpe_prompt.txt"
-    text = "Hello World こんにちは!"
     pfile.write_text(text, encoding="utf-8")
-    qp = td / "quant_Q4_K_M_mix.gguf"
-    r = subprocess.run(
-        [str(exe), "--gguf", str(qp), "--gguf-info", "--prompt-file", str(pfile)],
-        capture_output=True, text=True, encoding="utf-8",
-    )
+    r = run_info(exe, td / "quant_Q4_K_M_mix.gguf", "--prompt-file", str(pfile))
     assert r.returncode == 0, f"BPE test failed:\n{r.stdout}\n{r.stderr}"
-    m_ids = re.search(r"BPE_IDS\((\d+)\):(.*)", r.stdout)
-    m_dec = re.search(r"BPE_DEC:(.*)", r.stdout)
-    assert m_ids and m_dec, f"Missing BPE output:\n{r.stdout}"
-    ids = [int(x) for x in m_ids.group(2).strip().split()]
-    dec = m_dec.group(1)
+    m = re.search(r"BPE_IDS\((\d+)\):(.*)\nBPE_DEC:(.*)", r.stdout)
+    assert m, f"Missing BPE output:\n{r.stdout}"
+    return [int(x) for x in m.group(2).split()], m.group(3)
+
+
+def test_gpt2_bpe(exe: Path, td: Path) -> None:
+    text = "Hello World こんにちは!"
+    ids, dec = run_bpe(exe, td, text)
     assert 259 in ids, f"Expected merged 'Hello' (259) in {ids}"
     assert 260 in ids, f"Expected merged ' W' (260) in {ids}"
     assert 265 in ids, f"Expected merged Japanese 'こん' (265) in {ids}"
     assert dec == text, f"UTF-8 round-trip mismatch: got {dec!r}, expected {text!r}"
     print(f"PASS GPT-2 BPE    | '{text}' -> {len(ids)} tokens (Hello=259, ' W'=260, 'こん'=265) -> exact UTF-8 round-trip!")
+
+    # Text without spaces used to be cut after 1024 bytes
+    unit = "こんにちは"
+    unit_ids, _ = run_bpe(exe, td, unit)
+    ids, dec = run_bpe(exe, td, unit * 400)
+    assert dec == unit * 400, f"Long text without spaces: {len(dec)} of {len(unit) * 400} characters came back"
+    assert ids == unit_ids * 400, "Long text without spaces: unexpected tokens"
+    print(f"PASS GPT-2 BPE    | {len(unit) * 400} characters without spaces -> {len(ids)} tokens")
 
 
 def main() -> None:

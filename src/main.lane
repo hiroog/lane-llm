@@ -800,9 +800,10 @@ fn main(argc: i32, argv: **u8) -> i32 {
             cast(state.logits[2], f64), cast(state.logits[3], f64),
         );
         if prompt_explicit {
-            var enc_ids: [u32; 256];
+            let enc_max: u64 = cstr_len(prompt);
+            let enc_ids: *u32 = cast(alloc_aligned64((enc_max + 1) * 4), *u32);
             var enc_cnt: u64 = 0;
-            tok_encode(&tok, prompt, cstr_len(prompt), &enc_ids[0], &enc_cnt, 256);
+            tok_encode(&tok, prompt, enc_max, enc_ids, &enc_cnt, enc_max);
             printf("BPE_IDS(%llu):", enc_cnt);
             var ek: u64 = 0;
             while ek < enc_cnt { printf(" %u", enc_ids[ek]); ek += 1; }
@@ -816,6 +817,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
                 ek += 1;
             }
             printf("\n");
+            free_aligned64(cast(enc_ids, *u8));
         }
         if prompt_buf != null { free_bytes(prompt_buf); }
         thread_pool_destroy(&pool); run_state_free(&state); tok_free(&tok); model_weights_free(&mw);

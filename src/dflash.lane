@@ -206,7 +206,7 @@ fn dflash_load_model(path: *const u8, tgt_cfg: *const ModelConfig) -> DFlashMode
     ti = 0;
     while ti < n_t { entries[ti].data_ptr = ptr_add(db, entries[ti].offset); ti += 1; }
 
-    df.fc           = gguf_bind_mat(entries, n_t, "fc.weight", df.dim, df.n_embd_enc);
+    df.fc           = gguf_bind_mat(false, entries, n_t, "fc.weight", df.dim, df.n_embd_enc);
     df.enc_out_norm = gguf_bind_norm(entries, n_t, "enc.output_norm.weight", df.dim);
     df.output_norm  = gguf_bind_norm(entries, n_t, "output_norm.weight", df.dim);
 
@@ -214,9 +214,9 @@ fn dflash_load_model(path: *const u8, tgt_cfg: *const ModelConfig) -> DFlashMode
     let sel_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, "selector_hidden.weight", &sel_ok);
     if sel_ok {
         df.has_selector = true;
-        df.sel_hidden = WeightMat { kind: ggml_to_weight_kind(sel_te.ggml_type), data: sel_te.data_ptr, rows: df.selector_rank, cols: df.dim };
-        df.sel_prev   = gguf_bind_mat(entries, n_t, "selector_predecessor.weight", tgt_cfg.vocab_size, df.selector_rank);
-        df.sel_next   = gguf_bind_mat(entries, n_t, "selector_successor.weight",   tgt_cfg.vocab_size, df.selector_rank);
+        df.sel_hidden = WeightMat { kind: ggml_to_weight_kind(sel_te.ggml_type), data: sel_te.data_ptr, rows: df.selector_rank, cols: df.dim, exact: false };
+        df.sel_prev   = gguf_bind_mat(false, entries, n_t, "selector_predecessor.weight", tgt_cfg.vocab_size, df.selector_rank);
+        df.sel_next   = gguf_bind_mat(false, entries, n_t, "selector_successor.weight",   tgt_cfg.vocab_size, df.selector_rank);
     }
 
     var l: u64 = 0;
@@ -239,10 +239,10 @@ fn dflash_load_model(path: *const u8, tgt_cfg: *const ModelConfig) -> DFlashMode
         var n_fcp: ByteBuf = gguf_layer_name(l, "ffn_conv_proj.weight");
 
         dl.attn_norm = gguf_bind_norm(entries, n_t, n_an.data, df.dim);
-        dl.wq        = gguf_bind_mat(entries, n_t, n_wq.data, df.q_dim, df.dim);
-        dl.wk        = gguf_bind_mat(entries, n_t, n_wk.data, df.kv_dim, df.dim);
-        dl.wv        = gguf_bind_mat(entries, n_t, n_wv.data, df.kv_dim, df.dim);
-        dl.wo        = gguf_bind_mat(entries, n_t, n_wo.data, df.dim, df.q_dim);
+        dl.wq        = gguf_bind_mat(false, entries, n_t, n_wq.data, df.q_dim, df.dim);
+        dl.wk        = gguf_bind_mat(false, entries, n_t, n_wk.data, df.kv_dim, df.dim);
+        dl.wv        = gguf_bind_mat(false, entries, n_t, n_wv.data, df.kv_dim, df.dim);
+        dl.wo        = gguf_bind_mat(false, entries, n_t, n_wo.data, df.dim, df.q_dim);
 
         var qok: bool = false;
         let qte: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_qn.data, &qok);
@@ -253,22 +253,22 @@ fn dflash_load_model(path: *const u8, tgt_cfg: *const ModelConfig) -> DFlashMode
         }
 
         dl.ffn_norm = gguf_bind_norm(entries, n_t, n_fn.data, df.dim);
-        dl.w_gate   = gguf_bind_mat(entries, n_t, n_fg.data, df.ffn_dim, df.dim);
-        dl.w_up     = gguf_bind_mat(entries, n_t, n_fu.data, df.ffn_dim, df.dim);
-        dl.w_down   = gguf_bind_mat(entries, n_t, n_fd.data, df.dim, df.ffn_dim);
+        dl.w_gate   = gguf_bind_mat(false, entries, n_t, n_fg.data, df.ffn_dim, df.dim);
+        dl.w_up     = gguf_bind_mat(false, entries, n_t, n_fu.data, df.ffn_dim, df.dim);
+        dl.w_down   = gguf_bind_mat(false, entries, n_t, n_fd.data, df.dim, df.ffn_dim);
 
         var ac_ok: bool = false;
         let acp_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_acp.data, &ac_ok);
         if ac_ok {
             dl.has_attn_conv  = true;
-            dl.attn_conv_proj = WeightMat { kind: ggml_to_weight_kind(acp_te.ggml_type), data: acp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim };
+            dl.attn_conv_proj = WeightMat { kind: ggml_to_weight_kind(acp_te.ggml_type), data: acp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim, exact: false };
             dl.attn_conv_base = gguf_bind_norm(entries, n_t, n_acb.data, df.dim * df.conv_kernel * 2);
         }
         var fc_ok: bool = false;
         let fcp_te: GgufTensorEntry = gguf_find_tensor(entries, n_t, n_fcp.data, &fc_ok);
         if fc_ok {
             dl.has_ffn_conv  = true;
-            dl.ffn_conv_proj = WeightMat { kind: ggml_to_weight_kind(fcp_te.ggml_type), data: fcp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim };
+            dl.ffn_conv_proj = WeightMat { kind: ggml_to_weight_kind(fcp_te.ggml_type), data: fcp_te.data_ptr, rows: df.conv_proj_dim, cols: df.dim, exact: false };
             dl.ffn_conv_base = gguf_bind_norm(entries, n_t, n_fcb.data, df.dim * df.conv_kernel * 2);
         }
 

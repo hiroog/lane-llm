@@ -35,6 +35,7 @@ struct WeightMat {
     data: *const u8,
     rows: u64,
     cols: u64,
+    exact: bool, // true: always multiply in F32; false: batches may round to BF16 (`vdpbf16ps`)
 }
 
 struct NormVec {

@@ -6,7 +6,7 @@
 
 **100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](https://github.com/hiroog/lane) compiler in **3.8 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU**, and dense Qwen3 and Qwen3.5 models **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU**, and Qwen3, Qwen3.5 and Qwen3.6 models **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -79,8 +79,21 @@ The kernels are written in Lane too; no CUDA SDK is needed, only the NVIDIA driv
 
 For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 tok/s prefill and 23 tok/s decode.
 
-- Supported: dense Qwen3 and Qwen3.5 models with `Q4_K` / `Q5_K` / `Q6_K` weights (`Q4_K_M` GGUFs) that fit into GPU memory. Not yet: Qwen3.6 / Qwen4 (MoE layers), `--mtp`, `--dflash`.
-- All math is F32. Over the whole vocabulary, logits differ from the F32 CPU engine by less than 0.0001 (`tests/gpu_check.lane`).
+**Qwen3.6-35B-A3B** `UD-Q4_K_M` (22.7 GB) does not fit into 16 GB, so the GPU and the CPU share the work:
+
+| PC | 128-tok Prefill | 512-tok Prefill | 2,048-tok Prefill | 128-tok Decode | Decode, CPU only |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| RTX 5060 Ti 16 GB + Core i7-13700 (`--threads 8`) | **230 tok/s** | **490 tok/s** | **940 tok/s** | **55 tok/s** | 18 tok/s |
+| RTX 4060 Ti 16 GB + Ryzen 9 3950X (`--threads 16`) | **185 tok/s** | **506 tok/s** | **580 tok/s** | **45 tok/s** | 13 tok/s |
+
+- The experts are 20 of the 22.7 GB, but each token uses only 8 of the 256 per layer. Everything else runs on the GPU, together with the experts of as many layers as fit (25 of 40 here). The CPU computes the experts of the other layers; for 256 or more prompt tokens at once, those experts are copied to the GPU instead. The first long prompt after the start is slower (about 200–290 tok/s for 512 tokens), because the experts are then read through `mmap` for the first time.
+- `--gpu-experts N` limits the number of layers with experts on the GPU, to leave memory for other programs: with 0, Qwen3.6 needs about 3 GB and decodes at about 32 tok/s. A larger `--ctx` also takes room from the experts (22 layers with `--ctx 32768`).
+- Set `--threads` to the number of physical (performance) cores: with the default of 12 the two PCs decode at 52 and 33 tok/s.
+
+Notes:
+
+- Supported: Qwen3, Qwen3.5 and Qwen3.6 models with `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` weights (`Q4_K_M` GGUFs). Dense models must fit into GPU memory. Not yet: Qwen4, `--mtp`, `--dflash`.
+- All math is F32. Over the whole vocabulary, logits differ from the F32 CPU engine by less than 0.0001 (`tests/gpu_check.lane`). With Qwen3.6, rounding can also decide between two experts with almost the same router score: that happened in 5 of 93,824 choices, always with scores less than 0.00001 apart. From then on the logits differ by 0.01 to 1.
 - Qwen3-4B uses about 3.2 GB of GPU memory with the default context; every 1,000 tokens of `--ctx` add about 0.3 GB. Qwen3.5-4B uses 3.0 GB and only 0.07 GB more per 1,000 tokens, because three out of four layers keep a state of fixed size.
 
 ### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)

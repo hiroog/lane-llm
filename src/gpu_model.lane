@@ -1,5 +1,7 @@
-// src/gpu_model.lane — Runs dense Qwen3 and Qwen3.5 models on an NVIDIA GPU (kernels: gpu_kernels.lane)
+// src/gpu_model.lane — Runs Qwen3, Qwen3.5 and Qwen3.6 MoE models on an NVIDIA GPU (kernels: gpu_kernels.lane)
 // The CPU decodes the token embeddings and samples from the logits; everything in between runs on the GPU.
+// Exception: the experts of a MoE model may be larger than the GPU memory. The layers whose experts do not fit run their
+// feed-forward part on the CPU, or, for long prompts, on the GPU after copying the experts there.
 import "std/mem.lane";
 import "std/io.lane";
 import "std/gpu.lane";
@@ -7,6 +9,7 @@ import "config.lane";
 import "quant.lane";
 
 const GPU_BATCH: u64 = 512;       // prompt tokens processed at once
+const GPU_BATCH_MOE: u64 = 2048;  // the same for MoE models, which may have to copy experts for every batch
 const GPU_GEMV_MAX: u64 = 8;      // up to this many tokens run one by one instead of as a batch
 const GPU_GEMV_ROWS: u64 = 8;     // GEMV_ROWS in gpu_kernels.lane
 const GPU_GEMV_BLOCKS: u64 = 64;  // widest matrix (in 256-weight blocks) that fits the shared memory of `gemv`
@@ -23,6 +26,10 @@ const GPU_W_Q4: u64 = 0;          // W_* in gpu_kernels.lane
 const GPU_W_Q5: u64 = 1;
 const GPU_W_Q6: u64 = 2;
 const GPU_W_F32: u64 = 3;
+const GPU_W_Q8: u64 = 4;
+const GPU_STAGE_BYTES: u64 = 33554432;    // weights are copied and rearranged in pieces of this size
+const GPU_RESERVE_BYTES: u64 = 419430400; // GPU memory that MoE experts leave free for other programs
+const GPU_COPY_EXPERTS_MIN: u64 = 256;    // from this many tokens on, copying experts to the GPU beats running them on the CPU
 
 struct GpuMat {
     kind: u64, // GPU_W_*
@@ -57,36 +64,68 @@ struct GpuLayer {
     w_gate: GpuMat,
     w_up: GpuMat,
     w_down: GpuMat,
+    is_moe: bool,        // w_gate, w_up and w_down are the shared expert
+    router: GpuMat,      // [n_experts + 1, dim]; the last row is the gate of the shared expert
+    exp_gate: GpuMat,    // all experts, one after another; data = 0: only in CPU memory
+    exp_up: GpuMat,
+    exp_down: GpuMat,
+}
+
+// Runs the MoE feed-forward part of a layer on the CPU: x [bt, dim] is updated in place
+struct GpuCpuMoe {
+    run: fn(*u8, u64, *f32, u64) -> void, // (ctx, layer, x, bt)
+    ctx: *u8,
 }
 
 struct GpuModel {
     g: Gpu,
     fn_gemv: *u8,           // Q4_K and Q6_K only
-    fn_gemv_all_kinds: *u8,
+    fn_gemv_kquant: *u8,    // also Q5_K and F32
+    fn_gemv_q8: *u8,        // Q8_0 and F32
     fn_gemm: *u8,
     fn_rmsnorm: *u8,
     fn_qk_rope: *u8,
     fn_attention: *u8,
     fn_deltanet: *u8,
     fn_swiglu: *u8,
+    fn_repack: *u8,
+    fn_moe_route: *u8,
+    fn_gemv_experts: *u8,
+    fn_gemv_experts_down: *u8,
+    fn_gemm_experts: *u8,
+    fn_moe_sum: *u8,
     layers: *GpuLayer,
+    batch: u64,    // prompt tokens processed at once
     final_norm: u64,
     lm_head: GpuMat,
     cos_tab: u64,
     sin_tab: u64,
-    x: u64,        // [GPU_BATCH, dim]
-    xb: u64,       // [GPU_BATCH, dim]
-    q: u64,        // [GPU_BATCH, q_dim (twice that with an output gate) or ssm_qkv_dim]
-    k: u64,        // [GPU_BATCH, kv_dim]
-    v: u64,        // [GPU_BATCH, kv_dim]
-    attn_out: u64, // [GPU_BATCH, q_dim or ssm_d_inner]
+    x: u64,        // [batch, dim]
+    xb: u64,       // [batch, dim]
+    q: u64,        // [batch, q_dim (twice that with an output gate) or ssm_qkv_dim]
+    k: u64,        // [batch, kv_dim]
+    v: u64,        // [batch, kv_dim]
+    attn_out: u64, // [batch, q_dim or ssm_d_inner]
     attn_state: u64, // [GPU_ATT_SEGMENTS, n_heads, 2]
-    ssm_z: u64,    // [GPU_BATCH, ssm_d_inner]
-    ssm_ab: u64,   // [GPU_BATCH, 2, ssm_dt_rank]
-    gate: u64,     // [GPU_BATCH, ffn_dim]
-    up: u64,       // [GPU_BATCH, ffn_dim]
+    ssm_z: u64,    // [batch, ssm_d_inner]
+    ssm_ab: u64,   // [batch, 2, ssm_dt_rank]
+    gate: u64,     // [batch, ffn_dim]
+    up: u64,       // [batch, ffn_dim]
+    stage: u64,    // [GPU_STAGE_BYTES]
+    // MoE only. A batch has batch * n_experts_used "pairs" of a token and one of its experts
+    route: u64,         // router logits [batch, n_experts + 1]
+    expert_ids: u64,    // [pairs]
+    expert_weights: u64, // [pairs]
+    expert_gate: u64,   // [pairs, expert_ffn_dim]
+    expert_up: u64,     // [pairs, expert_ffn_dim]
+    expert_out: u64,    // [pairs, dim]
+    expert_copy: u64,   // room for one of exp_gate, exp_up, exp_down; 0 if every layer has its own
+    lists: u64,         // the three arrays below
+    ids_host: *u32,     // [pairs]
+    lists_host: *u32,   // pairs sorted by expert: their tokens [pairs], their numbers [pairs], tiles [.., 3]
+    expert_layers: u64, // layers whose experts are in GPU memory
     logits: u64,   // [vocab_size]
-    x_host: *f32,  // [GPU_BATCH, dim]
+    x_host: *f32,  // [batch, dim]
     bytes: u64,    // GPU memory in use
 }
 
@@ -95,6 +134,28 @@ struct GpuModel {
 fn gpu_model_fail(m: *GpuModel, what: *const u8) -> void {
     printf("lane-llm error: GPU %s failed: %s\n%s\n", what, gpu_error_name(&m.g), &m.g.log[0]);
     exit(1);
+}
+
+// Kernel arguments; each value sits in its own 8-byte slot
+struct GpuArgs {
+    slots: [u64; 20],
+    ptrs: [*u8; 20],
+    n: u64,
+}
+
+fn arg_ptr(a: *GpuArgs, v: u64) -> void {
+    a.slots[a.n] = v;
+    a.ptrs[a.n] = cast(&a.slots[a.n], *u8);
+    a.n += 1;
+}
+
+fn arg_u32(a: *GpuArgs, v: u64) -> void { arg_ptr(a, v & 0xFFFFFFFF); }
+fn arg_f32(a: *GpuArgs, v: f32) -> void { arg_ptr(a, cast(bitcast(v, u32), u64)); }
+
+fn gpu_run(m: *GpuModel, kernel: *u8, a: *GpuArgs, gx: u64, gy: u64, lx: u64, ly: u64) -> void {
+    if !gpu_dispatch3(&m.g, kernel, cast(gx, u32), cast(gy, u32), 1, cast(lx, u32), cast(ly, u32), 1, &a.ptrs[0]) {
+        gpu_model_fail(m, "kernel start");
+    }
 }
 
 fn gpu_model_alloc(m: *GpuModel, bytes: u64) -> u64 {
@@ -123,102 +184,112 @@ fn gpu_model_put_norm(m: *GpuModel, w: *const NormVec) -> u64 {
     return p;
 }
 
-// Rearranges a 210-byte GGUF Q6_K block for the kernels; the layout is described in gpu_kernels.lane
-fn gpu_pack_q6k(src: *const u8, dst: *u8) -> void {
-    let hi_src: *const u8 = ptr_add(src, 128);
-    let hi_dst: *u32 = cast(ptr_add(dst, 128), *u32);
-    var c: u64 = 0;
-    while c < 4 {
-        // GGUF: weights 64c.. are the low (c even) or high (c odd) 4 bits of the 64 bytes at 64 * (c / 2)
-        let lo_src: *const u8 = ptr_add(src, (c >> 1) * 64);
-        let shift: u8 = cast((c & 1) * 4, u8);
-        var i: u64 = 0;
-        while i < 32 {
-            dst[c * 32 + i] = ((lo_src[i] >> shift) & 15) | (((lo_src[i + 32] >> shift) & 15) << 4);
-            i += 1;
-        }
-        // Upper 2 bits of 4 x 4 weights per u32: weight 4i + m goes to bit 8m + 2i
-        i = 0;
-        while i < 4 {
-            let part: u64 = i >> 1;
-            let shift2: u32 = cast((c & 1) * 4 + (i & 1) * 2, u32);
-            let from: *const u32 = cast(ptr_add(hi_src, (c >> 1) * 32 + part * 16), *const u32);
-            var bits: u32 = 0;
-            var j: u64 = 0;
-            while j < 4 {
-                bits |= ((load_unaligned(u32, ptr_add(from, j)) >> shift2) & 0x03030303) << cast(j * 2, u32);
-                j += 1;
-            }
-            hi_dst[c * 4 + i] = bits;
-            i += 1;
-        }
-        c += 1;
-    }
-    mem_copy(ptr_add(dst, 192), ptr_add(src, 192), 16);
+fn gpu_kind(k: WeightKind) -> u64 {
+    if k == WeightKind.GGUF_Q4_K { return GPU_W_Q4; }
+    if k == WeightKind.GGUF_Q5_K { return GPU_W_Q5; }
+    if k == WeightKind.GGUF_Q6_K { return GPU_W_Q6; }
+    if k == WeightKind.GGUF_Q8_0 { return GPU_W_Q8; }
+    return GPU_W_F32; // stands for every format that must be converted
 }
 
-// Q5_K: only the 32 bytes with the upper bits (after the 16 bytes of scales) change, and they move to the end
-fn gpu_pack_q5k(src: *const u8, dst: *u8) -> void {
-    let hi_src: *const u8 = ptr_add(src, 16);
-    let hi_dst: *u32 = cast(ptr_add(dst, 144), *u32);
-    mem_copy(dst, src, 16);
-    mem_copy(ptr_add(dst, 16), ptr_add(src, 48), 128);
-    var c: u64 = 0;
-    while c < 4 {
-        // GGUF: bit k of byte j belongs to weight j of chunk k. Here weight 4i + m of a half chunk goes to bit 8m + i,
-        // or 8m + i + 4 in the odd chunk
-        var part: u64 = 0;
-        while part < 2 {
-            var bits: u32 = 0;
-            var i: u64 = 0;
-            while i < 4 {
-                let v: u32 = load_unaligned(u32, cast(ptr_add(hi_src, part * 16 + i * 4), *const u32)) >> cast(c * 2, u32);
-                bits |= ((v & 0x01010101) | ((v & 0x02020202) << 3)) << cast(i, u32);
-                i += 1;
-            }
-            hi_dst[c * 2 + part] = bits;
-            part += 1;
-        }
-        c += 1;
+// Copies blocks first .. first + n - 1 (of 256 weights) of the GGUF matrix w to the same place in dst, in the layout of the kernels
+fn gpu_model_copy_blocks(m: *GpuModel, w: *const WeightMat, dst: u64, first: u64, n: u64) -> void {
+    let kind: u64 = gpu_kind(w.kind);
+    let size: u64 = mat_storage_bytes(w.kind, 1, 256);
+    if kind == GPU_W_Q4 {
+        if !gpu_upload(&m.g, dst + first * size, ptr_add(w.data, first * size), n * size) { gpu_model_fail(m, "upload"); }
+        return;
     }
-}
-
-// Q5_K and Q6_K blocks in the layout of the kernels
-fn gpu_model_put_packed(m: *GpuModel, w: *const WeightMat, kind: u64) -> u64 {
-    let n: u64 = w.rows * (w.cols >> 8);
-    let bytes: u64 = mat_storage_bytes(w.kind, w.rows, w.cols);
-    let tmp: *u8 = alloc_aligned64(bytes);
-    var i: u64 = 0;
-    while i < n {
-        if kind == GPU_W_Q5 {
-            gpu_pack_q5k(ptr_add(w.data, i * 176), ptr_add(tmp, i * 176));
-        } else {
-            let src: *const u8 = ptr_add(w.data, i * 210);
-            gpu_pack_q6k(src, ptr_add(tmp, i * 208));
-            tmp[n * 208 + i * 2] = src[208];
-            tmp[n * 208 + i * 2 + 1] = src[209];
-        }
-        i += 1;
+    var done: u64 = 0;
+    while done < n {
+        let count: u64 = min(n - done, GPU_STAGE_BYTES / size);
+        if !gpu_upload(&m.g, m.stage, ptr_add(w.data, (first + done) * size), count * size) { gpu_model_fail(m, "upload"); }
+        var a: GpuArgs;
+        a.n = 0;
+        arg_ptr(&a, m.stage);
+        arg_ptr(&a, dst);
+        arg_u32(&a, kind);
+        arg_u32(&a, count);
+        arg_u32(&a, first + done);
+        arg_u32(&a, w.rows * (w.cols >> 8));
+        gpu_run(m, m.fn_repack, &a, (count + 255) / 256, 1, 256, 1);
+        done += count;
     }
-    let p: u64 = gpu_model_put(m, tmp, bytes);
-    free_aligned64(tmp);
-    return p;
 }
 
 fn gpu_model_put_mat(m: *GpuModel, w: *const WeightMat) -> GpuMat {
-    var out: GpuMat = GpuMat { kind: GPU_W_Q4, data: 0, rows: w.rows, blocks: w.cols >> 8 };
-    if w.kind == WeightKind.GGUF_Q5_K { out.kind = GPU_W_Q5; }
-    else if w.kind == WeightKind.GGUF_Q6_K { out.kind = GPU_W_Q6; }
-    else if w.kind != WeightKind.GGUF_Q4_K {
-        printf("lane-llm error: --gpu supports Q4_K, Q5_K and Q6_K weights only (use a Q4_K_M GGUF)\n");
+    let blocks: u64 = w.cols >> 8;
+    if gpu_kind(w.kind) == GPU_W_F32 {
+        printf("lane-llm error: --gpu supports Q4_K, Q5_K, Q6_K and Q8_0 weights only (use a Q4_K_M GGUF)\n");
         exit(1);
     }
-    if out.kind == GPU_W_Q4 {
-        out.data = gpu_model_put(m, w.data, mat_storage_bytes(w.kind, w.rows, w.cols));
-    } else {
-        out.data = gpu_model_put_packed(m, w, out.kind);
-    }
+    let out: GpuMat = GpuMat {
+        kind: gpu_kind(w.kind), data: gpu_model_alloc(m, mat_storage_bytes(w.kind, w.rows, w.cols)), rows: w.rows, blocks: blocks,
+    };
+    gpu_model_copy_blocks(m, w, out.data, 0, w.rows * blocks);
     return out;
+}
+
+// The experts of a layer as one matrix
+fn all_experts(w: *const WeightMat, n_experts: u64) -> WeightMat {
+    var all: WeightMat = *w;
+    all.rows = w.rows * n_experts;
+    return all;
+}
+
+fn expert_bytes(l: *const LayerWeights, n_experts: u64) -> u64 {
+    return (l.moe_gate_stride + l.moe_up_stride + l.moe_down_stride) * n_experts;
+}
+
+fn gpu_free_bytes(m: *GpuModel) -> u64 {
+    let f: *u8 = std_gpu_symbol(m.g.lib, "cuMemGetInfo_v2");
+    var free: u64 = 0;
+    var total: u64 = 0;
+    if f != null {
+        let info: fn(*u64, *u64) -> i32 = bitcast(f, fn(*u64, *u64) -> i32);
+        if info(&free, &total) != 0 { return 0; }
+    }
+    return free;
+}
+
+// Moves the experts of up to max_layers layers to the GPU, as long as there is room
+fn gpu_model_put_experts(m: *GpuModel, mw: *const ModelWeights, max_layers: u64) -> void {
+    let c: *const ModelConfig = &mw.cfg;
+    let pairs: u64 = m.batch * c.n_experts_used;
+    var copy_bytes: u64 = 0;
+    var total: u64 = 0;
+    var i: u64 = 0;
+    while i < c.n_layers {
+        let l: *const LayerWeights = &mw.layers[i];
+        copy_bytes = max(copy_bytes, max(max(l.moe_gate_stride, l.moe_up_stride), l.moe_down_stride) * c.n_experts);
+        total += expert_bytes(l, c.n_experts);
+        i += 1;
+    }
+    let lists_bytes: u64 = (pairs * 2 + (c.n_experts + pairs / GPU_GEMM_TOKENS) * 3) * 4;
+    m.route          = gpu_model_alloc(m, m.batch * (c.n_experts + 1) * 4);
+    m.expert_ids     = gpu_model_alloc(m, pairs * 4);
+    m.expert_weights = gpu_model_alloc(m, pairs * 4);
+    m.expert_gate    = gpu_model_alloc(m, pairs * c.expert_ffn_dim * 4);
+    m.expert_up      = gpu_model_alloc(m, pairs * c.expert_ffn_dim * 4);
+    m.expert_out     = gpu_model_alloc(m, pairs * c.dim * 4);
+    m.lists          = gpu_model_alloc(m, lists_bytes);
+    m.ids_host   = cast(alloc_aligned64(pairs * 4), *u32);
+    m.lists_host = cast(alloc_aligned64(lists_bytes), *u32);
+    if max_layers < c.n_layers || gpu_free_bytes(m) < total + GPU_RESERVE_BYTES { m.expert_copy = gpu_model_alloc(m, copy_bytes); }
+    i = 0;
+    while i < c.n_layers && i < max_layers {
+        let src: *const LayerWeights = &mw.layers[i];
+        let dst: *GpuLayer = &m.layers[i];
+        if gpu_free_bytes(m) < expert_bytes(src, c.n_experts) + GPU_RESERVE_BYTES { break; }
+        let gate: WeightMat = all_experts(&src.moe_gate_exps, c.n_experts);
+        let up: WeightMat   = all_experts(&src.moe_up_exps, c.n_experts);
+        let down: WeightMat = all_experts(&src.moe_down_exps, c.n_experts);
+        dst.exp_gate = gpu_model_put_mat(m, &gate);
+        dst.exp_up   = gpu_model_put_mat(m, &up);
+        dst.exp_down = gpu_model_put_mat(m, &down);
+        i += 1;
+    }
+    m.expert_layers = i;
 }
 
 // Two small matrices of any format as one F32 matrix: the rows of `w0`, then those of `w1`
@@ -271,7 +342,7 @@ fn gpu_ptx_path() -> ByteBuf {
 
 fn gpu_model_supported(mw: *const ModelWeights) -> bool {
     let c: *const ModelConfig = &mw.cfg;
-    if !c.has_qk_norm || !c.rope_neox || c.n_experts != 0 || c.hc_mult > 1 { return false; }
+    if !c.has_qk_norm || !c.rope_neox || c.hc_mult > 1 { return false; }
     if (c.head_dim != 128 && c.head_dim != 256) || c.rope_dim > c.head_dim || (c.rope_dim & 3) != 0 { return false; }
     if c.n_heads % c.n_kv_heads != 0 || c.n_heads / c.n_kv_heads > 8 { return false; }
     if ((c.dim | c.ffn_dim | c.q_dim) & 255) != 0 || max(c.dim, c.q_dim) > GPU_GEMV_BLOCKS * 256 { return false; }
@@ -280,10 +351,16 @@ fn gpu_model_supported(mw: *const ModelWeights) -> bool {
         if c.ssm_conv_kernel != 4 || c.ssm_state_size != 128 || c.ssm_head_v_dim != 128 || c.ssm_sigmoid_gate { return false; }
         if c.ssm_dt_rank % c.ssm_n_group != 0 || (c.ssm_d_inner & 255) != 0 || c.ssm_d_inner > GPU_GEMV_BLOCKS * 256 { return false; }
     }
+    if c.n_experts > 0 {
+        if c.n_experts > 256 || c.n_experts_used * c.expert_ffn_dim > GPU_GEMV_BLOCKS * 256 { return false; }
+        if ((c.expert_ffn_dim | c.shared_ffn_dim) & 255) != 0 { return false; }
+    }
     var i: u64 = 0;
     while i < c.n_layers {
         let l: *const LayerWeights = &mw.layers[i];
-        if l.is_moe || l.has_hc || l.has_ple || l.ssm_fused_qkv_gate || l.ssm_fused_ba { return false; }
+        if l.is_moe != (c.n_experts > 0) || l.is_moe != l.has_shared_exp { return false; }
+        if l.is_moe && max(max(gpu_kind(l.moe_gate_exps.kind), gpu_kind(l.moe_up_exps.kind)), gpu_kind(l.moe_down_exps.kind)) > GPU_W_Q6 { return false; }
+        if l.has_hc || l.has_ple || l.ssm_fused_qkv_gate || l.ssm_fused_ba { return false; }
         i += 1;
     }
     return true;
@@ -291,10 +368,11 @@ fn gpu_model_supported(mw: *const ModelWeights) -> bool {
 
 // Loads the model into GPU memory. Prints the reason and exits if that is not possible.
 // cos_tab / sin_tab: RoPE tables of the CPU engine, [max_seq, rope_dim / 2]
-fn gpu_model_create(mw: *const ModelWeights, cos_tab: *const f32, sin_tab: *const f32) -> *GpuModel {
+// max_expert_layers: MoE layers that may keep their experts in GPU memory
+fn gpu_model_create(mw: *const ModelWeights, cos_tab: *const f32, sin_tab: *const f32, max_expert_layers: u64) -> *GpuModel {
     let c: *const ModelConfig = &mw.cfg;
     if !gpu_model_supported(mw) {
-        printf("lane-llm error: --gpu supports dense Qwen3 and Qwen3.5 models only\n");
+        printf("lane-llm error: --gpu supports Qwen3, Qwen3.5 and Qwen3.6 models only\n");
         exit(1);
     }
     let m: *GpuModel = cast(alloc_aligned64(sizeof(GpuModel)), *GpuModel);
@@ -309,25 +387,43 @@ fn gpu_model_create(mw: *const ModelWeights, cos_tab: *const f32, sin_tab: *cons
     }
     bytebuf_destroy(&path);
     m.fn_gemv      = gpu_model_kernel(m, module, "gemv");
-    m.fn_gemv_all_kinds = gpu_model_kernel(m, module, "gemv_all_kinds");
+    m.fn_gemv_kquant = gpu_model_kernel(m, module, "gemv_kquant");
+    m.fn_gemv_q8   = gpu_model_kernel(m, module, "gemv_q8");
     m.fn_gemm      = gpu_model_kernel(m, module, "gemm");
     m.fn_rmsnorm   = gpu_model_kernel(m, module, "rmsnorm");
     m.fn_qk_rope   = gpu_model_kernel(m, module, "qk_rope");
     m.fn_attention = gpu_model_kernel(m, module, select(c.head_dim == 128, "attention_128", "attention_256"));
     m.fn_deltanet  = gpu_model_kernel(m, module, "deltanet");
     m.fn_swiglu    = gpu_model_kernel(m, module, "swiglu");
+    m.fn_repack    = gpu_model_kernel(m, module, "repack");
+    m.fn_moe_route = gpu_model_kernel(m, module, "moe_route");
+    m.fn_gemv_experts      = gpu_model_kernel(m, module, "gemv_experts");
+    m.fn_gemv_experts_down = gpu_model_kernel(m, module, "gemv_experts_down");
+    m.fn_gemm_experts      = gpu_model_kernel(m, module, "gemm_experts");
+    m.fn_moe_sum   = gpu_model_kernel(m, module, "moe_sum");
+    m.stage        = gpu_model_alloc(m, GPU_STAGE_BYTES);
 
     let cache_bytes: u64 = c.max_seq * c.kv_dim * 4;
+    m.batch = select(c.n_experts > 0, GPU_BATCH_MOE, GPU_BATCH);
     m.layers = cast(alloc_aligned64(c.n_layers * sizeof(GpuLayer)), *GpuLayer);
+    mem_zero(cast(m.layers, *u8), c.n_layers * sizeof(GpuLayer));
     var i: u64 = 0;
     while i < c.n_layers {
         let src: *const LayerWeights = &mw.layers[i];
         let dst: *GpuLayer = &m.layers[i];
         dst.input_norm = gpu_model_put_norm(m, &src.input_norm);
         dst.post_norm  = gpu_model_put_norm(m, &src.post_norm);
-        dst.w_gate = gpu_model_put_mat(m, &src.w_gate);
-        dst.w_up   = gpu_model_put_mat(m, &src.w_up);
-        dst.w_down = gpu_model_put_mat(m, &src.w_down);
+        dst.is_moe = src.is_moe;
+        dst.w_gate = gpu_model_put_mat(m, select(src.is_moe, &src.moe_sh_gate, &src.w_gate));
+        dst.w_up   = gpu_model_put_mat(m, select(src.is_moe, &src.moe_sh_up, &src.w_up));
+        dst.w_down = gpu_model_put_mat(m, select(src.is_moe, &src.moe_sh_down, &src.w_down));
+        if src.is_moe {
+            var gate_row: WeightMat = src.moe_router;
+            gate_row.kind = src.moe_sh_gate_inp.kind;
+            gate_row.data = src.moe_sh_gate_inp.data;
+            gate_row.rows = 1;
+            dst.router = gpu_model_put_f32_pair(m, &src.moe_router, &gate_row);
+        }
         dst.is_ssm = src.is_ssm;
         if src.is_ssm {
             dst.ssm_qkv     = gpu_model_put_mat(m, &src.ssm_qkv);
@@ -361,20 +457,21 @@ fn gpu_model_create(mw: *const ModelWeights, cos_tab: *const f32, sin_tab: *cons
     let ssm_qkv_dim: u64 = select(c.n_ssm_layers > 0, c.ssm_qkv_dim, 0);
     let ssm_d_inner: u64 = select(c.n_ssm_layers > 0, c.ssm_d_inner, 0);
     if c.n_ssm_layers > 0 {
-        m.ssm_z  = gpu_model_alloc(m, GPU_BATCH * ssm_d_inner * 4);
-        m.ssm_ab = gpu_model_alloc(m, GPU_BATCH * c.ssm_dt_rank * 2 * 4);
+        m.ssm_z  = gpu_model_alloc(m, m.batch * ssm_d_inner * 4);
+        m.ssm_ab = gpu_model_alloc(m, m.batch * c.ssm_dt_rank * 2 * 4);
     }
-    m.x        = gpu_model_alloc(m, GPU_BATCH * c.dim * 4);
-    m.xb       = gpu_model_alloc(m, GPU_BATCH * c.dim * 4);
-    m.q        = gpu_model_alloc(m, GPU_BATCH * max(c.q_dim * select(c.has_gated_attn, 2, 1), ssm_qkv_dim) * 4);
-    m.k        = gpu_model_alloc(m, GPU_BATCH * c.kv_dim * 4);
-    m.v        = gpu_model_alloc(m, GPU_BATCH * c.kv_dim * 4);
-    m.attn_out = gpu_model_alloc(m, GPU_BATCH * max(c.q_dim, ssm_d_inner) * 4);
+    m.x        = gpu_model_alloc(m, m.batch * c.dim * 4);
+    m.xb       = gpu_model_alloc(m, m.batch * c.dim * 4);
+    m.q        = gpu_model_alloc(m, m.batch * max(c.q_dim * select(c.has_gated_attn, 2, 1), ssm_qkv_dim) * 4);
+    m.k        = gpu_model_alloc(m, m.batch * c.kv_dim * 4);
+    m.v        = gpu_model_alloc(m, m.batch * c.kv_dim * 4);
+    m.attn_out = gpu_model_alloc(m, m.batch * max(c.q_dim, ssm_d_inner) * 4);
     m.attn_state = gpu_model_alloc(m, GPU_ATT_SEGMENTS * c.n_heads * 2 * 4);
-    m.gate     = gpu_model_alloc(m, GPU_BATCH * c.ffn_dim * 4);
-    m.up       = gpu_model_alloc(m, GPU_BATCH * c.ffn_dim * 4);
+    m.gate     = gpu_model_alloc(m, m.batch * max(c.ffn_dim, c.shared_ffn_dim) * 4);
+    m.up       = gpu_model_alloc(m, m.batch * max(c.ffn_dim, c.shared_ffn_dim) * 4);
     m.logits   = gpu_model_alloc(m, c.vocab_size * 4);
-    m.x_host   = cast(alloc_aligned64(GPU_BATCH * c.dim * 4), *f32);
+    m.x_host   = cast(alloc_aligned64(m.batch * c.dim * 4), *f32);
+    if c.n_experts > 0 { gpu_model_put_experts(m, mw, max_expert_layers); }
     return m;
 }
 
@@ -384,32 +481,14 @@ fn gpu_model_free(m: *GpuModel) -> void {
     gpu_close(&m.g);
     free_aligned64(cast(m.layers, *u8));
     free_aligned64(cast(m.x_host, *u8));
+    if m.ids_host != null {
+        free_aligned64(cast(m.ids_host, *u8));
+        free_aligned64(cast(m.lists_host, *u8));
+    }
     free_aligned64(cast(m, *u8));
 }
 
 // ==================== Forward pass ====================
-
-// Kernel arguments; each value sits in its own 8-byte slot
-struct GpuArgs {
-    slots: [u64; 20],
-    ptrs: [*u8; 20],
-    n: u64,
-}
-
-fn arg_ptr(a: *GpuArgs, v: u64) -> void {
-    a.slots[a.n] = v;
-    a.ptrs[a.n] = cast(&a.slots[a.n], *u8);
-    a.n += 1;
-}
-
-fn arg_u32(a: *GpuArgs, v: u64) -> void { arg_ptr(a, v & 0xFFFFFFFF); }
-fn arg_f32(a: *GpuArgs, v: f32) -> void { arg_ptr(a, cast(bitcast(v, u32), u64)); }
-
-fn gpu_run(m: *GpuModel, kernel: *u8, a: *GpuArgs, gx: u64, gy: u64, lx: u64, ly: u64) -> void {
-    if !gpu_dispatch3(&m.g, kernel, cast(gx, u32), cast(gy, u32), 1, cast(lx, u32), cast(ly, u32), 1, &a.ptrs[0]) {
-        gpu_model_fail(m, "kernel start");
-    }
-}
 
 // Up to three matrices with the same number of columns, multiplied with the same input by one kernel start
 struct GpuMul {
@@ -439,7 +518,7 @@ fn mul_args(u: *const GpuMul, a: *GpuArgs, step: u64) -> u64 {
         let r: u64 = select(i < u.n, u.mats[i].rows, 0);
         arg_u32(a, r);
         rows += (r + step - 1) / step * step;
-        if i < u.n { kinds |= u.mats[i].kind << (i * 2); }
+        if i < u.n { kinds |= u.mats[i].kind << (i * 4); }
         i += 1;
     }
     arg_u32(a, kinds);
@@ -448,6 +527,27 @@ fn mul_args(u: *const GpuMul, a: *GpuArgs, step: u64) -> u64 {
 
 // One token; `input` (GPU_INPUT_*) says how x and x2 are combined before the multiplication
 fn gpu_gemv(m: *GpuModel, c: *const ModelConfig, u: *const GpuMul, x: u64, x2: u64, input: u64, eps: f32) -> void {
+    var used: u64 = 0; // bit k: GPU_W_* = k
+    var i: u64 = 0;
+    while i < u.n { used |= 1 << u.mats[i].kind; i += 1; }
+    var kernel: *u8 = m.fn_gemv;
+    if (used & (1 << GPU_W_Q8)) != 0 {
+        kernel = m.fn_gemv_q8;
+        if (used & ~((1 << GPU_W_Q8) | (1 << GPU_W_F32))) != 0 { // no kernel for this mixture
+            i = 0;
+            while i < u.n {
+                var one: GpuMul;
+                one.n = 0;
+                one.add = u.add;
+                mul_push(&one, &u.mats[i], u.out[i]);
+                gpu_gemv(m, c, &one, x, x2, input, eps);
+                i += 1;
+            }
+            return;
+        }
+    } else if (used & ((1 << GPU_W_Q5) | (1 << GPU_W_F32))) != 0 {
+        kernel = m.fn_gemv_kquant;
+    }
     var a: GpuArgs;
     let rows: u64 = mul_args(u, &a, GPU_GEMV_ROWS);
     arg_ptr(&a, x);
@@ -455,18 +555,9 @@ fn gpu_gemv(m: *GpuModel, c: *const ModelConfig, u: *const GpuMul, x: u64, x2: u
     arg_u32(&a, input);
     arg_f32(&a, eps);
     arg_u32(&a, select(u.add, 1, 0));
-    let width: u64 = u.mats[0].blocks * 8;
-    let sets: u64 = max(GPU_GEMV_ITEMS / width, 1);
     arg_u32(&a, GPU_GEMV_ROUNDS);
     arg_u32(&a, c.head_dim);
-    let rows_per_group: u64 = sets * GPU_GEMV_ROUNDS * GPU_GEMV_ROWS;
-    var kernel: *u8 = m.fn_gemv;
-    var i: u64 = 0;
-    while i < u.n {
-        if u.mats[i].kind != GPU_W_Q4 && u.mats[i].kind != GPU_W_Q6 { kernel = m.fn_gemv_all_kinds; }
-        i += 1;
-    }
-    gpu_run(m, kernel, &a, 1, (rows + rows_per_group - 1) / rows_per_group, width, sets);
+    gpu_run_gemv(m, kernel, &a, u.mats[0].blocks, rows);
 }
 
 fn gpu_gemm(m: *GpuModel, u: *const GpuMul, x: u64, bt: u64) -> void {
@@ -590,32 +681,226 @@ fn gpu_ffn(m: *GpuModel, c: *const ModelConfig, l: *const GpuLayer, bt: u64) -> 
     mul_push(&gate_up, &l.w_gate, m.gate);
     mul_push(&gate_up, &l.w_up, m.up);
     gpu_mul_normed(m, c, &gate_up, m.x, l.post_norm, bt);
+    gpu_ffn_down(m, c, l, bt);
+}
 
+// Router, the experts it picks, and the shared expert
+fn gpu_moe(m: *GpuModel, mw: *const ModelWeights, layer: u64, bt: u64, cpu: *const GpuCpuMoe) -> void {
+    let c: *const ModelConfig = &mw.cfg;
+    let l: *const GpuLayer = &m.layers[layer];
+    if l.exp_gate.data == 0 && bt < GPU_COPY_EXPERTS_MIN {
+        let run: fn(*u8, u64, *f32, u64) -> void = cpu.run;
+        if !gpu_download(&m.g, cast(m.x_host, *u8), m.x, bt * c.dim * 4) { gpu_model_fail(m, "download"); }
+        run(cpu.ctx, layer, m.x_host, bt);
+        if !gpu_upload(&m.g, m.x, cast(m.x_host, *u8), bt * c.dim * 4) { gpu_model_fail(m, "upload"); }
+        return;
+    }
+
+    var u: GpuMul;
+    u.n = 0;
+    u.add = false;
+    mul_push(&u, &l.router, m.route);
+    mul_push(&u, &l.w_gate, m.gate);
+    mul_push(&u, &l.w_up, m.up);
+    gpu_mul_normed(m, c, &u, m.x, l.post_norm, bt);
+    var a: GpuArgs;
+    a.n = 0;
+    arg_ptr(&a, m.route);
+    arg_ptr(&a, m.expert_ids);
+    arg_ptr(&a, m.expert_weights);
+    arg_ptr(&a, m.up);
+    arg_u32(&a, c.n_experts);
+    arg_u32(&a, c.n_experts_used);
+    arg_u32(&a, l.w_up.rows);
+    gpu_run(m, m.fn_moe_route, &a, bt, 1, 256, 1);
+
+    if bt == 1 && l.exp_gate.data != 0 { gpu_experts_single(m, c, l); } else { gpu_experts_batch(m, mw, layer, bt); }
+    gpu_ffn_down(m, c, l, bt);
+}
+
+// Group shape of the gemv kernels for x of `blocks` blocks
+fn gpu_run_gemv(m: *GpuModel, kernel: *u8, a: *GpuArgs, blocks: u64, rows: u64) -> void {
+    let width: u64 = blocks * 8;
+    let sets: u64 = max(GPU_GEMV_ITEMS / width, 1);
+    let rows_per_group: u64 = sets * GPU_GEMV_ROUNDS * GPU_GEMV_ROWS;
+    gpu_run(m, kernel, a, 1, (rows + rows_per_group - 1) / rows_per_group, width, sets);
+}
+
+fn gpu_experts_single(m: *GpuModel, c: *const ModelConfig, l: *const GpuLayer) -> void {
+    var a: GpuArgs;
+    a.n = 0;
+    arg_ptr(&a, l.exp_gate.data);
+    arg_ptr(&a, l.exp_up.data);
+    arg_ptr(&a, m.expert_gate);
+    arg_ptr(&a, m.expert_up);
+    arg_ptr(&a, m.expert_ids);
+    arg_ptr(&a, m.x);
+    arg_ptr(&a, l.post_norm);
+    arg_u32(&a, c.expert_ffn_dim);
+    arg_u32(&a, c.n_experts);
+    arg_u32(&a, c.n_experts_used);
+    arg_u32(&a, l.exp_gate.kind | (l.exp_up.kind << 4));
+    arg_f32(&a, c.rms_eps);
+    arg_u32(&a, GPU_GEMV_ROUNDS);
+    gpu_run_gemv(m, m.fn_gemv_experts, &a, l.exp_gate.blocks, c.n_experts_used * c.expert_ffn_dim * 2);
+
+    a.n = 0;
+    arg_ptr(&a, l.exp_down.data);
+    arg_ptr(&a, m.x);
+    arg_ptr(&a, m.expert_ids);
+    arg_ptr(&a, m.expert_weights);
+    arg_ptr(&a, m.expert_gate);
+    arg_ptr(&a, m.expert_up);
+    arg_u32(&a, c.dim);
+    arg_u32(&a, c.n_experts);
+    arg_u32(&a, c.n_experts_used);
+    arg_u32(&a, l.exp_down.kind);
+    arg_u32(&a, GPU_GEMV_ROUNDS);
+    gpu_run_gemv(m, m.fn_gemv_experts_down, &a, l.exp_down.blocks * c.n_experts_used, c.dim);
+}
+
+// The experts chosen for a batch, as lists for gemm_experts
+struct ExpertLists {
+    pairs: u64,
+    tiles: u64,
+    tokens_at: u64, // GPU addresses
+    pairs_at: u64,
+    tiles_at: u64,
+    used: [bool; 256],
+}
+
+// Sorts the (token, expert) pairs in m.expert_ids by expert
+fn gpu_expert_lists(m: *GpuModel, c: *const ModelConfig, bt: u64, out: *ExpertLists) -> void {
+    let k: u64 = c.n_experts_used;
+    let n: u64 = bt * k;
+    if !gpu_download(&m.g, cast(m.ids_host, *u8), m.expert_ids, n * 4) { gpu_model_fail(m, "download"); }
+    var next: [u64; 257];
+    var i: u64 = 0;
+    while i < 257 { next[i] = 0; i += 1; }
+    i = 0;
+    while i < n { next[cast(m.ids_host[i], u64) + 1] += 1; i += 1; }
+    let tokens: *u32 = m.lists_host;
+    let numbers: *u32 = ptr_add(tokens, n);
+    let tiles: *u32 = ptr_add(numbers, n);
+    var n_tiles: u64 = 0;
+    var e: u64 = 0;
+    while e < 256 {
+        out.used[e] = next[e + 1] > 0;
+        next[e + 1] += next[e];
+        var first: u64 = next[e];
+        while first < next[e + 1] {
+            tiles[n_tiles * 3] = cast(e, u32);
+            tiles[n_tiles * 3 + 1] = cast(first, u32);
+            first = min(first + GPU_GEMM_TOKENS, next[e + 1]);
+            tiles[n_tiles * 3 + 2] = cast(first, u32);
+            n_tiles += 1;
+        }
+        e += 1;
+    }
+    i = 0;
+    while i < n {
+        let id: u64 = cast(m.ids_host[i], u64);
+        let at: u64 = next[id];
+        next[id] = at + 1;
+        tokens[at] = cast(i / k, u32);
+        numbers[at] = cast(i, u32);
+        i += 1;
+    }
+    if !gpu_upload(&m.g, m.lists, cast(m.lists_host, *u8), (n * 2 + n_tiles * 3) * 4) { gpu_model_fail(m, "upload"); }
+    out.pairs = n;
+    out.tiles = n_tiles;
+    out.tokens_at = m.lists;
+    out.pairs_at = m.lists + n * 4;
+    out.tiles_at = m.lists + n * 8;
+}
+
+// y = x * W^T for every pair. by_token: x has one row per token and y one per list entry; otherwise x has one row per
+// list entry and y one per pair number. w is used if on_gpu has no data: its experts in use are copied first.
+fn gpu_gemm_experts(
+    m: *GpuModel, on_gpu: *const GpuMat, w: *const WeightMat, n_experts: u64, lists: *const ExpertLists,
+    x: u64, y: u64, by_token: bool,
+) -> void {
+    let blocks: u64 = w.cols >> 8;
+    var data: u64 = on_gpu.data;
+    if data == 0 {
+        data = m.expert_copy;
+        let all: WeightMat = all_experts(w, n_experts);
+        var e: u64 = 0;
+        while e < n_experts {
+            let first: u64 = e;
+            while e < n_experts && lists.used[e] { e += 1; }
+            if e > first { gpu_model_copy_blocks(m, &all, data, first * w.rows * blocks, (e - first) * w.rows * blocks); }
+            e += 1;
+        }
+    }
+    var a: GpuArgs;
+    a.n = 0;
+    arg_ptr(&a, data);
+    arg_ptr(&a, y);
+    arg_ptr(&a, x);
+    arg_ptr(&a, lists.tiles_at);
+    arg_ptr(&a, select(by_token, lists.tokens_at, lists.pairs_at));
+    arg_u32(&a, w.rows);
+    arg_u32(&a, n_experts);
+    arg_u32(&a, gpu_kind(w.kind));
+    arg_u32(&a, blocks);
+    arg_u32(&a, select(by_token, 1, 0));
+    gpu_run(m, m.fn_gemm_experts, &a, lists.tiles, w.rows / GPU_GEMM_ROWS, GPU_GEMM_ROWS * GPU_GEMM_TOKENS / 64, 1);
+}
+
+// Expects the normalized input in m.xb
+fn gpu_experts_batch(m: *GpuModel, mw: *const ModelWeights, layer: u64, bt: u64) -> void {
+    let c: *const ModelConfig = &mw.cfg;
+    let l: *const GpuLayer = &m.layers[layer];
+    let w: *const LayerWeights = &mw.layers[layer];
+    var lists: ExpertLists;
+    gpu_expert_lists(m, c, bt, &lists);
+    gpu_gemm_experts(m, &l.exp_gate, &w.moe_gate_exps, c.n_experts, &lists, m.xb, m.expert_gate, true);
+    gpu_gemm_experts(m, &l.exp_up, &w.moe_up_exps, c.n_experts, &lists, m.xb, m.expert_up, true);
+    gpu_swiglu(m, m.expert_gate, m.expert_up, lists.pairs * c.expert_ffn_dim);
+    gpu_gemm_experts(m, &l.exp_down, &w.moe_down_exps, c.n_experts, &lists, m.expert_gate, m.expert_out, false);
+    var a: GpuArgs;
+    a.n = 0;
+    arg_ptr(&a, m.x);
+    arg_ptr(&a, m.expert_out);
+    arg_ptr(&a, m.expert_weights);
+    arg_u32(&a, c.dim);
+    arg_u32(&a, c.n_experts_used);
+    arg_u32(&a, bt * c.dim);
+    gpu_run(m, m.fn_moe_sum, &a, (bt * c.dim / 4 + 255) / 256, 1, 256, 1);
+}
+
+fn gpu_swiglu(m: *GpuModel, gate: u64, up: u64, n: u64) -> void {
+    var a: GpuArgs;
+    a.n = 0;
+    arg_ptr(&a, gate);
+    arg_ptr(&a, up);
+    arg_u32(&a, n);
+    gpu_run(m, m.fn_swiglu, &a, (n + 255) / 256, 1, 256, 1);
+}
+
+// x += W_down * (silu(gate) * up)
+fn gpu_ffn_down(m: *GpuModel, c: *const ModelConfig, l: *const GpuLayer, bt: u64) -> void {
     var down: GpuMul;
     down.n = 0;
     down.add = true;
     mul_push(&down, &l.w_down, m.x);
-    var a: GpuArgs;
     if bt == 1 && l.w_down.blocks <= GPU_GEMV_BLOCKS { gpu_gemv(m, c, &down, m.gate, m.up, GPU_INPUT_SWIGLU, 0.0); return; }
-    a.n = 0;
-    arg_ptr(&a, m.gate);
-    arg_ptr(&a, m.up);
-    arg_u32(&a, bt * c.ffn_dim);
-    gpu_run(m, m.fn_swiglu, &a, (bt * c.ffn_dim + 255) / 256, 1, 256, 1);
+    gpu_swiglu(m, m.gate, m.up, bt * l.w_gate.rows);
     gpu_gemm(m, &down, m.gate, bt);
 }
 
 // Adds n_tok tokens at positions pos0.. to the KV cache and the recurrent states; position 0 starts afresh.
-// logits (may be null) receives those of the last token.
+// logits (may be null) receives those of the last token. cpu_moe is only used if some experts are not on the GPU.
 fn gpu_model_forward(
     m: *GpuModel, mw: *const ModelWeights,
-    tokens: *const u32, n_tok: u64, pos0: u64, logits: *f32,
+    tokens: *const u32, n_tok: u64, pos0: u64, logits: *f32, cpu_moe: *const GpuCpuMoe,
 ) -> void {
     let c: *const ModelConfig = &mw.cfg;
     var done: u64 = 0;
     while done < n_tok {
         let rem: u64 = n_tok - done;
-        let bt: u64 = select(rem <= GPU_GEMV_MAX, 1, min(rem, GPU_BATCH));
+        let bt: u64 = select(rem <= GPU_GEMV_MAX, 1, min(rem, m.batch));
         var b: u64 = 0;
         while b < bt {
             dequant_row_to_f32(&mw.embed_tokens, cast(tokens[done + b], u64), ptr_add(m.x_host, b * c.dim));
@@ -626,7 +911,7 @@ fn gpu_model_forward(
         while l < c.n_layers {
             let lw: *GpuLayer = &m.layers[l];
             if lw.is_ssm { gpu_ssm_layer(m, c, lw, bt, pos0 + done); } else { gpu_attention_layer(m, c, lw, bt, pos0 + done); }
-            gpu_ffn(m, c, lw, bt);
+            if lw.is_moe { gpu_moe(m, mw, l, bt, cpu_moe); } else { gpu_ffn(m, c, lw, bt); }
             l += 1;
         }
         done += bt;

@@ -6,7 +6,7 @@
 
 **100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](https://github.com/hiroog/lane) compiler in **3.8 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU**, and dense Qwen3 models **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -58,6 +58,23 @@ MoE models (the two 35B-A3B rows) run batches in exact F32; dense models round b
 
 The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--threads 8` before this change; its results vary by about 10–30% between runs.
 
+### NVIDIA GPUs (`--gpu`)
+
+The kernels are written in Lane too; no CUDA SDK is needed, only the NVIDIA driver.
+
+| Model (`Q4_K_M`) | GPU | 128-tok Prefill | 512-tok Prefill | 128-tok Decode | Decode at 2,048 tokens |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Qwen3-4B** | RTX 5060 Ti 16 GB | **984 tok/s** | **1,343 tok/s** | **111 tok/s** | 95 tok/s |
+| **Qwen3-4B** | RTX 4060 Ti 16 GB | **927 tok/s** | **1,286 tok/s** | **86 tok/s** | 72 tok/s |
+| **Qwen3-8B** | RTX 5060 Ti 16 GB | **595 tok/s** | — | **63 tok/s** | — |
+| **Qwen3-8B** | RTX 4060 Ti 16 GB | **605 tok/s** | — | **49 tok/s** | — |
+
+For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 tok/s prefill and 23 tok/s decode.
+
+- Supported: dense Qwen3 models with `Q4_K` / `Q6_K` weights (`Q4_K_M` GGUFs) that fit into GPU memory. Not yet: Qwen3.5 / 3.6 / Qwen4 (SSM and MoE layers), `--mtp`, `--dflash`.
+- All math is F32. Over the whole vocabulary, logits differ from the F32 CPU engine by less than 0.0001 (`tests/gpu_check.lane`).
+- Qwen3-4B uses about 3.2 GB of GPU memory with the default context; every 1,000 tokens of `--ctx` add about 0.3 GB.
+
 ### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)
 
 | Model | Method | Workload | Baseline | **Speculative Decode** | **Speedup** | Tokens / Step | Draft Hit | Eff. DDR5 BW |
@@ -103,6 +120,9 @@ The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--thre
 # Use `.\build.cmd x86-64-v3` for AVX2 CPUs (e.g. Zen 2 / Zen 3 / Intel Haswell+)
 .\build.cmd
 
+# Dense Qwen3 models on an NVIDIA GPU
+.\bin\lane-llm.exe --gguf .\models\Qwen3-4B-Q4_K_M.gguf --gpu --chat
+
 # Launch OpenAI-compatible API Server + Built-in Web Chat UI with Qwen4-35B-A3B + MTP!
 .\bin\lane-llm.exe --gguf .\models\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 12 --serve --port 8080
 # -> Open http://127.0.0.1:8080/ in your browser, OR connect Open WebUI / Cline / OpenAI SDK to http://127.0.0.1:8080/v1
@@ -126,6 +146,9 @@ python3 ../lane/bin/lane build ../lane/lanec/main.lane -o bin/lanec
 # `native` selects BF16 by itself with lanec from hiroog/lane#8 or later; use `--march znver5` with older ones
 ./bin/lanec build src/main.lane --std-dir ../lane/std --march native -o bin/lane-llm
 ./bin/lane-llm --gguf ./models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 16 --serve --port 8080   # --threads = physical cores
+
+# Optional: kernels for --gpu (NVIDIA), kept next to the executable
+./bin/lanec build src/gpu_kernels.lane --std-dir ../lane/std --target nvptx64-nvidia-cuda -o bin/lane-llm-gpu.ptx
 ```
 
 ## License

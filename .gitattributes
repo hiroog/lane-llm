@@ -1,0 +1,3 @@
+# Exclude helper scripts and tests from GitHub Linguist so the repo isn't mislabeled as Python/Batchfile
+*.py linguist-detectable=false
+*.cmd linguist-detectable=false

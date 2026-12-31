@@ -1,5 +1,9 @@
 # lane-llm (v0.9)
 
+[![Language: Pure Lane 100%](https://img.shields.io/badge/Language-Pure%20Lane%20100%25-3b82f6?style=flat-square)](https://github.com/hiroog/lane)
+[![Dependencies: Zero](https://img.shields.io/badge/Dependencies-Zero-22c55e?style=flat-square)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-eab308?style=flat-square)](LICENSE)
+
 **100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](https://github.com/hiroog/lane) compiler in **3.8 seconds**.
 
 Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **100% on CPU**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!

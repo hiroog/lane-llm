@@ -348,39 +348,120 @@ fn tok_decode(t: *const Tokenizer, id: u32, out_len: *u64) -> *const u8 {
     return e.ptr;
 }
 
+// ==================== Encoding ====================
+// Byte-pair merging: the pair with the lowest rank goes first, the leftmost one among equals. A heap holds the
+// candidate pairs, so that long text without spaces (Japanese, for example) does not take quadratic time.
+
+struct MergeCand {
+    key: u64, // rank << 32 | position of the left token
+    left: u32,
+    right: u32,
+    merged: u32,
+}
+
+const TOK_END: u32 = 0xFFFF_FFFF;
+
+struct MergeScratch {
+    ids: *u32,  // token that starts at each byte of the segment
+    next: *u32, // position of the token after / before it, or TOK_END
+    prev: *u32,
+    heap: *MergeCand,
+    n_heap: u64,
+}
+
+// For segments of up to max_len bytes
+fn merge_scratch_create(max_len: u64) -> MergeScratch {
+    return MergeScratch {
+        ids: cast(alloc_aligned64(max_len * 4), *u32),
+        next: cast(alloc_aligned64(max_len * 4), *u32),
+        prev: cast(alloc_aligned64(max_len * 4), *u32),
+        heap: cast(alloc_aligned64(max_len * 3 * sizeof(MergeCand)), *MergeCand), // one per pair, then two per merge
+        n_heap: 0,
+    };
+}
+
+fn merge_scratch_free(m: *MergeScratch) -> void {
+    free_aligned64(cast(m.ids, *u8));
+    free_aligned64(cast(m.next, *u8));
+    free_aligned64(cast(m.prev, *u8));
+    free_aligned64(cast(m.heap, *u8));
+}
+
+// Adds the pair whose left token is at `pos`, if the vocabulary can merge it
+fn merge_push(t: *const Tokenizer, m: *MergeScratch, pos: u32) -> void {
+    let after: u32 = m.next[cast(pos, u64)];
+    if after == TOK_END { return; }
+    var c: MergeCand;
+    c.left = m.ids[cast(pos, u64)];
+    c.right = m.ids[cast(after, u64)];
+    c.merged = 0;
+    let rank: u32 = tok_lookup_merge(t, c.left, c.right, &c.merged);
+    if rank == 0xFFFF_FFFF { return; }
+    c.key = (cast(rank, u64) << 32) | cast(pos, u64);
+    var i: u64 = m.n_heap;
+    m.n_heap += 1;
+    while i > 0 && m.heap[(i - 1) >> 1].key > c.key {
+        m.heap[i] = m.heap[(i - 1) >> 1];
+        i = (i - 1) >> 1;
+    }
+    m.heap[i] = c;
+}
+
+fn merge_pop(m: *MergeScratch) -> MergeCand {
+    let top: MergeCand = m.heap[0];
+    m.n_heap -= 1;
+    let n: u64 = m.n_heap;
+    let last: MergeCand = m.heap[n];
+    var i: u64 = 0;
+    loop {
+        var child: u64 = i * 2 + 1;
+        if child >= n { break; }
+        if child + 1 < n && m.heap[child + 1].key < m.heap[child].key { child += 1; }
+        if m.heap[child].key >= last.key { break; }
+        m.heap[i] = m.heap[child];
+        i = child;
+    }
+    m.heap[i] = last;
+    return top;
+}
+
 fn tok_encode_segment(
-    t: *const Tokenizer, data: *const u8, len: u64,
+    t: *const Tokenizer, m: *MergeScratch, data: *const u8, len: u64,
     out_ids: *u32, out_cnt: *u64, max_out: u64,
 ) -> void {
     if len == 0 { return; }
-    var buf: [u32; 1024];
-    var n: u64 = min(len, 1024);
     var i: u64 = 0;
-    while i < n { buf[i] = t.byte_to_id[cast(data[i], u64)]; i += 1; }
-
-    loop {
-        if n < 2 { break; }
-        var best_rank: u32 = 0xFFFF_FFFF;
-        var best_pos: u64 = 0;
-        var best_merged: u32 = 0;
-        var p: u64 = 0;
-        while p + 1 < n {
-            var m_id: u32 = 0;
-            let rk: u32 = tok_lookup_merge(t, buf[p], buf[p + 1], &m_id);
-            if rk < best_rank { best_rank = rk; best_pos = p; best_merged = m_id; }
-            p += 1;
-        }
-        if best_rank == 0xFFFF_FFFF { break; }
-        buf[best_pos] = best_merged;
-        var s: u64 = best_pos + 1;
-        while s + 1 < n { buf[s] = buf[s + 1]; s += 1; }
-        n -= 1;
+    while i < len {
+        m.ids[i] = t.byte_to_id[cast(data[i], u64)];
+        m.next[i] = select(i + 1 < len, cast(i + 1, u32), TOK_END);
+        m.prev[i] = select(i > 0, cast(i, u32) - 1, TOK_END);
+        i += 1;
     }
-    var k: u64 = 0;
-    while k < n && *out_cnt < max_out {
-        out_ids[*out_cnt] = buf[k];
+    m.n_heap = 0;
+    i = 0;
+    while i + 1 < len { merge_push(t, m, cast(i, u32)); i += 1; }
+
+    while m.n_heap > 0 {
+        let c: MergeCand = merge_pop(m);
+        let pos: u32 = cast(c.key & 0xFFFF_FFFF, u32);
+        let after: u32 = m.next[cast(pos, u64)];
+        // Skip pairs that an earlier merge has changed (a merged-away token has the id TOK_END)
+        if after == TOK_END || m.ids[cast(pos, u64)] != c.left || m.ids[cast(after, u64)] != c.right { continue; }
+        let far: u32 = m.next[cast(after, u64)];
+        m.ids[cast(pos, u64)] = c.merged;
+        m.ids[cast(after, u64)] = TOK_END;
+        m.next[cast(pos, u64)] = far;
+        if far != TOK_END { m.prev[cast(far, u64)] = pos; }
+        merge_push(t, m, pos);
+        let before: u32 = m.prev[cast(pos, u64)];
+        if before != TOK_END { merge_push(t, m, before); }
+    }
+
+    var p: u32 = 0;
+    while p != TOK_END && *out_cnt < max_out {
+        out_ids[*out_cnt] = m.ids[cast(p, u64)];
         *out_cnt += 1;
-        k += 1;
+        p = m.next[cast(p, u64)];
     }
 }
 
@@ -388,20 +469,22 @@ fn tok_encode(
     t: *const Tokenizer, text: *const u8, text_len: u64,
     out_ids: *u32, out_cnt: *u64, max_out: u64,
 ) -> void {
+    if text_len == 0 { return; }
+    var m: MergeScratch = merge_scratch_create(text_len);
     var seg_start: u64 = 0;
     var i: u64 = 0;
     while i < text_len {
         let c: u8 = text[i];
         if c == '\n' {
             if i > seg_start {
-                tok_encode_segment(t, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
+                tok_encode_segment(t, &m, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
             }
             let nl_start: u64 = i;
             while i < text_len && text[i] == '\n' { i += 1; }
-            tok_encode_segment(t, ptr_add(text, nl_start), i - nl_start, out_ids, out_cnt, max_out);
+            tok_encode_segment(t, &m, ptr_add(text, nl_start), i - nl_start, out_ids, out_cnt, max_out);
             seg_start = i;
         } else if c == ' ' && i > seg_start {
-            tok_encode_segment(t, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
+            tok_encode_segment(t, &m, ptr_add(text, seg_start), i - seg_start, out_ids, out_cnt, max_out);
             seg_start = i;
             i += 1;
         } else {
@@ -409,6 +492,7 @@ fn tok_encode(
         }
     }
     if text_len > seg_start {
-        tok_encode_segment(t, ptr_add(text, seg_start), text_len - seg_start, out_ids, out_cnt, max_out);
+        tok_encode_segment(t, &m, ptr_add(text, seg_start), text_len - seg_start, out_ids, out_cnt, max_out);
     }
+    merge_scratch_free(&m);
 }

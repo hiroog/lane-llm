@@ -5,6 +5,7 @@ import "std/thread.lane";
 import "config.lane";
 import "quant.lane";
 import "kernels.lane";
+import "gpu_model.lane";
 
 extern "C" fn cosf(x: f32) -> f32;
 extern "C" fn sinf(x: f32) -> f32;
@@ -129,6 +130,7 @@ const MTP_TILE: u64 = 16;     // max tokens per MTP batch call (16 * 4 HC = 64 <
 // ==================== Dynamic RunState (Supports up to PREFILL_TILE = 64 tokens + Qwen3.5/4 + MTP!) ====================
 
 struct RunState {
+    gpu: *GpuModel,   // non-null: transformer_forward_batch runs on the GPU, which has its own KV cache
     x: *f32,          // [PREFILL_TILE, dim]
     xb: *f32,         // [PREFILL_TILE, dim]
     xb_bf16: *bf16,   // [PREFILL_TILE, max(dim, q_dim, ffn_dim, ssm_d_inner)]
@@ -245,7 +247,8 @@ struct RunState {
     snap_ple_toks: [u32; 32],// [MTP_MAX_DRAFT * 2]
 }
 
-fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool) -> RunState {
+// on_gpu: skip the CPU-side KV cache; the caller sets `gpu` afterwards
+fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool, on_gpu: bool) -> RunState {
     var s: RunState;
     mem_zero(cast(&s, *u8), sizeof(RunState));
     s.max_threads = max(nt, 1);
@@ -272,9 +275,11 @@ fn run_state_create(c: *const ModelConfig, nt: u64, enable_mtp: bool) -> RunStat
     s.hb_bf16  = cast(alloc_aligned64(PREFILL_TILE * c.ffn_dim * 2), *bf16);
     s.hb_sum   = cast(alloc_aligned64(PREFILL_TILE * max_g * 4), *f32);
     s.logits   = cast(alloc_aligned64(c.vocab_size * 4), *f32);
-    s.scores   = cast(alloc_aligned64(PREFILL_TILE * c.n_heads * c.max_seq * 4), *f32);
-    s.k_cache  = cast(alloc_aligned64(n_kv_l * c.max_seq * c.kv_dim * 4), *f32);
-    s.v_cache  = cast(alloc_aligned64(n_kv_l * c.max_seq * c.kv_dim * 4), *f32);
+    if !on_gpu {
+        s.scores   = cast(alloc_aligned64(PREFILL_TILE * c.n_heads * c.max_seq * 4), *f32);
+        s.k_cache  = cast(alloc_aligned64(n_kv_l * c.max_seq * c.kv_dim * 4), *f32);
+        s.v_cache  = cast(alloc_aligned64(n_kv_l * c.max_seq * c.kv_dim * 4), *f32);
+    }
     s.cos_tab  = cast(alloc_aligned64(c.max_seq * half * 4), *f32);
     s.sin_tab  = cast(alloc_aligned64(c.max_seq * half * 4), *f32);
 
@@ -438,6 +443,7 @@ fn run_state_reset_recurrent(s: *RunState) -> void {
 }
 
 fn run_state_free(s: *RunState) -> void {
+    gpu_model_free(s.gpu);
     free_aligned64(cast(s.x, *u8));
     free_aligned64(cast(s.xb, *u8));
     free_aligned64(cast(s.xb_bf16, *u8));
@@ -2116,6 +2122,10 @@ fn transformer_forward_batch(
     tokens: *const u32, n_tok: u64,
     pos0: u64, compute_logits: bool,
 ) -> void {
+    if s.gpu != null {
+        gpu_model_forward(s.gpu, mw, tokens, n_tok, pos0, select(compute_logits, s.logits, null));
+        return;
+    }
     var done: u64 = 0;
     while done < n_tok {
         let rem: u64 = n_tok - done;

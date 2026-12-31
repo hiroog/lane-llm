@@ -1,0 +1,83 @@
+// tests/gpu_check.lane — Compares GPU logits with the CPU engine on the same tokens.
+//   bin\lanec.exe build tests\gpu_check.lane --std-dir ..\lane\std --march x86-64-v3 -o bin\gpu_check.exe
+//   bin\gpu_check.exe model.gguf [batch tokens, default 700] [max difference, default 0.02]
+// Build for x86-64-v3 even on Zen 4/5: CPUs with BF16 round batch inputs, which alone shifts logits by 0.2-0.7%.
+import "../src/transformer.lane";
+import "../src/gguf.lane";
+import "std/time.lane";
+
+extern "C" fn atoi(s: *const u8) -> i32;
+
+fn argmax(v: *const f32, n: u64) -> u64 {
+    var best: u64 = 0;
+    var i: u64 = 1;
+    while i < n { if v[i] > v[best] { best = i; } i += 1; }
+    return best;
+}
+
+fn compare(what: *const u8, cpu: *const f32, gpu: *const f32, n: u64, limit: f32) -> bool {
+    var worst: f32 = 0.0;
+    var finite: bool = true;
+    var i: u64 = 0;
+    while i < n {
+        let d: f32 = abs(cpu[i] - gpu[i]);
+        if !(d < 1.0e30) { finite = false; }
+        worst = max(worst, d);
+        i += 1;
+    }
+    let a: u64 = argmax(cpu, n);
+    let b: u64 = argmax(gpu, n);
+    let ok: bool = finite && worst < limit;
+    printf("%-24s max difference %.5f, top token CPU %llu GPU %llu  %s\n", what, cast(worst, f64), a, b, select(ok, "OK", "MISMATCH"));
+    return ok;
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+    if argc < 2 { printf("usage: gpu_check model.gguf [batch tokens] [max difference]\n"); return 2; }
+    var n_batch: u64 = 700;
+    if argc > 2 { n_batch = cast(atoi(argv[2]), u64); }
+    var limit: f32 = 0.02;
+    if argc > 3 { limit = cast(atof(argv[3]), f32); }
+
+    var vocab: GgufVocabSlice;
+    mem_zero(cast(&vocab, *u8), sizeof(GgufVocabSlice));
+    var mw: ModelWeights = gguf_load_model(argv[1], &vocab);
+    let c: *const ModelConfig = &mw.cfg;
+    mw.cfg.max_seq = n_batch + 64;
+    let nt: u64 = min(thread_cpu_count(), 12);
+    var pool: ThreadPool = thread_pool_create(nt);
+    var cpu: RunState = run_state_create(c, nt, false, false);
+    var gpu: RunState = run_state_create(c, nt, false, true);
+    gpu.gpu = gpu_model_create(&mw, gpu.cos_tab, gpu.sin_tab);
+    printf("%s\n", &gpu.gpu.g.name[0]);
+
+    let ids: *u32 = cast(alloc_aligned64(n_batch * 4), *u32);
+    var i: u64 = 0;
+    while i < n_batch { ids[i] = cast((i * 7919 + 17) % 100000, u32); i += 1; }
+
+    // One batch, then a few single tokens, a short prompt after existing context, and single tokens again
+    var ok: bool = true;
+    transformer_forward_batch(&mw, &cpu, &pool, nt, ids, n_batch, 0, true);
+    transformer_forward_batch(&mw, &gpu, &pool, nt, ids, n_batch, 0, true);
+    ok = compare("batch", cpu.logits, gpu.logits, c.vocab_size, limit) && ok;
+    var pos: u64 = n_batch;
+    var step: u64 = 0;
+    while step < 9 {
+        var next: [u32; 20];
+        let top: u32 = cast(argmax(cpu.logits, c.vocab_size), u32);
+        let n: u64 = select(step == 4, 20, 1);
+        i = 0;
+        while i < n { next[i] = top + cast(i, u32); i += 1; }
+        transformer_forward_batch(&mw, &cpu, &pool, nt, &next[0], n, pos, true);
+        transformer_forward_batch(&mw, &gpu, &pool, nt, &next[0], n, pos, true);
+        ok = compare(select(n > 1, "20 tokens with context", "single token"), cpu.logits, gpu.logits, c.vocab_size, limit) && ok;
+        pos += n;
+        step += 1;
+    }
+    thread_pool_destroy(&pool);
+    run_state_free(&cpu);
+    run_state_free(&gpu);
+    model_weights_free(&mw);
+    printf("%s\n", select(ok, "ALL OK", "FAILED"));
+    return select(ok, cast(0, i32), cast(1, i32));
+}

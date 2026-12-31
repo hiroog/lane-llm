@@ -1,5 +1,6 @@
 bin/*.exe
 bin/lane-llm
+*.ptx
 *.o
 *.obj
 *.ll

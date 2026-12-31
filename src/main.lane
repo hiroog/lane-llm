@@ -543,7 +543,7 @@ fn run_turn(
 fn print_usage() -> void {
     printf("lane-llm v0.9 — 100%% Pure-Lane High-Performance Local LLM Engine\n");
     printf("Usage:\n");
-    printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16]\n");
+    printf("  lane-llm [--model <dir> | --gguf <file.gguf>] [--q4 | --q8 | --bf16] [--gpu]\n");
     printf("           [--mtp [mtp.gguf]] [--mtp-draft K] [--dflash <dflash.gguf>]\n");
     printf("           [--chat | --serve [--port 8080] [--host 127.0.0.1|0.0.0.0] | --bench | \"<prompt>\"]\n");
     printf("           [--max-tokens N] [--ctx N] [--temp T] [--top-p P] [--think | --no-think] [--threads N]\n");
@@ -584,6 +584,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var max_tokens: u64 = 160;
     var req_ctx: u64 = 0;
     var req_threads: u64 = 0;
+    var use_gpu: bool = false;
     var use_mtp: bool = false;
     var mtp_path: *const u8 = null;
     var dflash_path: *const u8 = null;
@@ -625,6 +626,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         else if cstr_eq(a, "--q4") { quant_mode = 2; }
         else if cstr_eq(a, "--q8") { quant_mode = 1; }
         else if cstr_eq(a, "--bf16") { quant_mode = 0; }
+        else if cstr_eq(a, "--gpu") { use_gpu = true; }
         else if cstr_eq(a, "--chat") { chat_mode = true; }
         else if cstr_eq(a, "--serve") { serve_mode = true; }
         else if cstr_eq(a, "--port") && i + 1 < argc { i += 1; serve_port = cast(atoi(argv[i]), u16); }
@@ -660,6 +662,11 @@ fn main(argc: i32, argv: **u8) -> i32 {
             }
             prompt = prompt_buf;
         }
+    }
+
+    if use_gpu && (use_mtp || dflash_path != null || quant_mode != 0) {
+        printf("lane-llm error: --gpu cannot be combined with --mtp, --dflash, --q4 or --q8\n");
+        return 1;
     }
 
     let t_load0: f64 = time_now_ms();
@@ -718,7 +725,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
     if use_mtp {
         mtp_prepare_q4_lm_head(&mw, &pool);
     }
-    var state: RunState = run_state_create(&mw.cfg, nt, use_mtp || df.enabled);
+    var state: RunState = run_state_create(&mw.cfg, nt, use_mtp || df.enabled, use_gpu);
+    if use_gpu { state.gpu = gpu_model_create(&mw, state.cos_tab, state.sin_tab); }
     var df_state: DFlashState = dflash_state_create(&df, &mw.cfg);
     let total_load_ms: f64 = time_now_ms() - t_load0;
 
@@ -746,6 +754,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             nt, total_load_ms, calc_active_weight_bytes_gb(&mw) * 1000.0,
         );
     }
+    if use_gpu { printf("GPU: %s | %.1f MB in use\n", &state.gpu.g.name[0], cast(state.gpu.bytes, f64) * 1e-6); }
     fflush(null);
 
     if gguf_info_only {
@@ -822,7 +831,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             dec_ms, 128.0 / (dec_ms * 1e-3), dec_ms / 128.0, bw);
     } else if serve_mode {
         let mname: *const u8 = select(gguf_path != null, model_basename(gguf_path), model_basename(model_dir));
-        let accel: *const u8 = select(df.enabled, "DFlash2 Speculative", select(use_mtp, "MTP Speculative", "AVX-512 CPU"));
+        let accel: *const u8 = select(df.enabled, "DFlash2 Speculative", select(use_mtp, "MTP Speculative", select(use_gpu, "NVIDIA GPU", "AVX-512 CPU")));
         run_http_server(
             &mw, &tok, &state, &df, &df_state,
             &pool, nt, mname, accel, serve_port, serve_bind_all,

@@ -709,6 +709,208 @@ fn matvec_fp_rows(
     }
 }
 
+// ==================== Sequential Lane-Packed GEMV (Q4_K / Q5_K / Q6_K / Q8_0) ====================
+//
+// Decode reads every weight once per token, so memory bandwidth is the limit. Each thread walks its
+// weights front to back as ONE stream and prefetches 2 KB ahead. A 32-byte load is split into its four
+// byte positions with shifts instead of being widened, and x is reordered once per call to match:
+//   xr[32 * g + 8 * b + l] = x[32 * g + 4 * l + b]   (byte b of 32-bit lane l)
+// All arithmetic is F32, so the results equal the row kernels above up to rounding.
+
+const SEQ_MAX_COLS: u64 = 16384;
+const SEQ_PREFETCH: u64 = 2048;
+
+@inline(always)
+fn seq_supported(k: WeightKind, cols: u64) -> bool {
+    return (k == WeightKind.GGUF_Q4_K || k == WeightKind.GGUF_Q5_K || k == WeightKind.GGUF_Q6_K || k == WeightKind.GGUF_Q8_0)
+        && (cols & 255) == 0 && cols <= SEQ_MAX_COLS;
+}
+
+@inline(always)
+@fastmath
+fn seq_pack_x(x: *const f32, xr: *f32, n: u64) -> void {
+    var g: u64 = 0;
+    while g < n {
+        let a: f32x16 = load_aligned(f32x16, ptr_add(x, g));
+        let b: f32x16 = load_aligned(f32x16, ptr_add(x, g + 16));
+        store_aligned(ptr_add(xr, g),      shuffle(a, b, 0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29));
+        store_aligned(ptr_add(xr, g + 16), shuffle(a, b, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15, 19, 23, 27, 31));
+        g += 32;
+    }
+}
+
+@inline(always)
+fn seq_ld32(p: *const u8) -> u64 { return cast(*cast(p, *const u32), u64); }
+
+@inline(always)
+fn seq_f16(p: *const u8) -> f32 { return cast(*cast(p, *const f16), f32); }
+
+// Eight 6-bit scales as [j0, j4, j1, j5, j2, j6, j3, j7]
+@inline(always)
+fn seq_unpack6(lo: u64, hi: u64) -> f32x8 {
+    let v: i32x8 = bitcast(splat(u64x4, lo | (hi << 32)), i32x8);
+    let sh: i32x8 = [0, 0, 8, 8, 16, 16, 24, 24];
+    return cast((v >> sh) & splat(i32x8, 63), f32x8);
+}
+
+// sum over 32 weights held as unsigned bytes in v
+@inline(always)
+@fastmath
+fn seq_dot32_u8(v: u32x8, xr: *const f32) -> f32x8 {
+    let m: u32x8 = splat(u32x8, 255);
+    let s0: f32x8 = cast(bitcast(v & m, i32x8), f32x8) * load_aligned(f32x8, xr);
+    let s1: f32x8 = fma(cast(bitcast((v >> splat(u32x8, 8)) & m, i32x8), f32x8), load_aligned(f32x8, ptr_add(xr, 8)), s0);
+    let s2: f32x8 = cast(bitcast((v >> splat(u32x8, 16)) & m, i32x8), f32x8) * load_aligned(f32x8, ptr_add(xr, 16));
+    let s3: f32x8 = fma(cast(bitcast(v >> splat(u32x8, 24), i32x8), f32x8), load_aligned(f32x8, ptr_add(xr, 24)), s2);
+    return s1 + s3;
+}
+
+@inline(always)
+fn seq_prefetch(p: *const u8) -> void {
+    prefetch_r(ptr_add(p, SEQ_PREFETCH), 0);
+    prefetch_r(ptr_add(p, SEQ_PREFETCH + 64), 0);
+    prefetch_r(ptr_add(p, SEQ_PREFETCH + 128), 0);
+}
+
+// Q4_K, and Q5_K where 32 extra bytes hold the fifth bits
+@inline(always)
+@fastmath
+fn seq_q45_rows(
+    w: *const u8, xr: *const f32, x_sum: *const f32, out: *f32,
+    nsb: u64, q5: bool, r0: u64, r1: u64,
+) -> void {
+    let bs: u64 = select(q5, 176, 144);
+    let m4: u32x8 = splat(u32x8, 0x0f0f0f0f);
+    let sh4: u32x8 = splat(u32x8, 4);
+    var sc: [f32; 8];
+    var p: *const u8 = ptr_add(w, r0 * nsb * bs);
+    var r: u64 = r0;
+    while r < r1 {
+        var a: f32x8 = splat(f32x8, 0.0);
+        var mn: f32x8 = splat(f32x8, 0.0);
+        var sb: u64 = 0;
+        while sb < nsb {
+            seq_prefetch(p);
+            let u0: u64 = seq_ld32(ptr_add(p, 4)); let u1: u64 = seq_ld32(ptr_add(p, 8)); let u2: u64 = seq_ld32(ptr_add(p, 12));
+            store_unaligned(&sc[0], seq_unpack6(u0 & 0x3f3f3f3f, (u2 & 0x0f0f0f0f) | ((u0 >> 2) & 0x30303030)) * splat(f32x8, seq_f16(p)));
+            let xs: f32x8 = load_unaligned(f32x8, ptr_add(x_sum, sb * 8));
+            mn = fma(seq_unpack6(u1 & 0x3f3f3f3f, ((u2 >> 4) & 0x0f0f0f0f) | ((u1 >> 2) & 0x30303030)) * splat(f32x8, seq_f16(ptr_add(p, 2))),
+                     shuffle(xs, xs, 0, 4, 1, 5, 2, 6, 3, 7), mn);
+            var hbits: u32x8 = splat(u32x8, 0);
+            if q5 { hbits = bitcast(load_unaligned(u8x32, ptr_add(p, 16)), u32x8); }
+            let qs: *const u8 = ptr_add(p, select(q5, 48, 16));
+            let xsb: *const f32 = ptr_add(xr, sb * 256);
+            var c: u64 = 0;
+            while c < 4 {
+                let v: u32x8 = bitcast(load_unaligned(u8x32, ptr_add(qs, c * 32)), u32x8);
+                var lo: u32x8 = v & m4;
+                var hi: u32x8 = (v >> sh4) & m4;
+                if q5 {
+                    let b: u32x8 = hbits >> splat(u32x8, cast(c * 2, u32));
+                    lo = lo | ((b & splat(u32x8, 0x01010101)) << sh4);
+                    hi = hi | ((b & splat(u32x8, 0x02020202)) << splat(u32x8, 3));
+                }
+                let s0: u64 = select(c < 2, c * 4, c * 4 - 7);
+                a = fma(splat(f32x8, sc[s0]), seq_dot32_u8(lo, ptr_add(xsb, c * 64)), a);
+                a = fma(splat(f32x8, sc[s0 + 2]), seq_dot32_u8(hi, ptr_add(xsb, c * 64 + 32)), a);
+                c += 1;
+            }
+            p = ptr_add(p, bs);
+            sb += 1;
+        }
+        out[r] = hsum(a - mn);
+        r += 1;
+    }
+}
+
+@inline(always)
+@fastmath
+fn seq_q6_rows(w: *const u8, xr: *const f32, out: *f32, nsb: u64, r0: u64, r1: u64) -> void {
+    let m4: u32x8 = splat(u32x8, 0x0f0f0f0f);
+    let m30: u32x8 = splat(u32x8, 0x30303030);
+    let k32: f32x8 = splat(f32x8, 32.0);
+    var p: *const u8 = ptr_add(w, r0 * nsb * 210);
+    var r: u64 = r0;
+    while r < r1 {
+        var a: f32x8 = splat(f32x8, 0.0);
+        var sb: u64 = 0;
+        while sb < nsb {
+            seq_prefetch(p);
+            prefetch_r(ptr_add(p, SEQ_PREFETCH + 192), 0);
+            let d: f32x8 = splat(f32x8, seq_f16(ptr_add(p, 208)));
+            var g: u64 = 0;
+            while g < 8 {
+                let half: u64 = g >> 2;
+                let k: u64 = g & 3;
+                let ql: u32x8 = bitcast(load_unaligned(u8x32, ptr_add(p, half * 64 + (k & 1) * 32)), u32x8);
+                let qh: u32x8 = bitcast(load_unaligned(u8x32, ptr_add(p, 128 + half * 32)), u32x8);
+                let lo: u32x8 = select(k >= 2, ql >> splat(u32x8, 4), ql) & m4;
+                var h2: u32x8 = qh << splat(u32x8, 4);
+                if k == 1 { h2 = qh << splat(u32x8, 2); }
+                if k == 2 { h2 = qh; }
+                if k == 3 { h2 = qh >> splat(u32x8, 2); }
+                let xg: *const f32 = ptr_add(xr, (sb * 8 + g) * 32);
+                let xq: f32x8 = (load_aligned(f32x8, xg) + load_aligned(f32x8, ptr_add(xg, 8))) + (load_aligned(f32x8, ptr_add(xg, 16)) + load_aligned(f32x8, ptr_add(xg, 24)));
+                let s: f32x8 = seq_dot32_u8(lo | (h2 & m30), xg) - k32 * xq;
+                // two signed 8-bit scales: weights 0..15 are lanes 0..3, weights 16..31 lanes 4..7
+                let sc2: i32x8 = splat(i32x8, cast(*cast(ptr_add(p, 192 + g * 2), *const u16), i32));
+                let shl: i32x8 = [24, 24, 24, 24, 16, 16, 16, 16];
+                a = fma(d * cast((sc2 << shl) >> splat(i32x8, 24), f32x8), s, a);
+                g += 1;
+            }
+            p = ptr_add(p, 210);
+            sb += 1;
+        }
+        out[r] = hsum(a);
+        r += 1;
+    }
+}
+
+@inline(always)
+@fastmath
+fn seq_q8_rows(w: *const u8, xr: *const f32, out: *f32, n_groups: u64, r0: u64, r1: u64) -> void {
+    let sh24: i32x8 = splat(i32x8, 24);
+    var p: *const u8 = ptr_add(w, r0 * n_groups * 34);
+    var r: u64 = r0;
+    while r < r1 {
+        var a: f32x8 = splat(f32x8, 0.0);
+        var g: u64 = 0;
+        while g < n_groups {
+            prefetch_r(ptr_add(p, SEQ_PREFETCH), 0);
+            let v: i32x8 = bitcast(load_unaligned(u8x32, ptr_add(p, 2)), i32x8);
+            let xg: *const f32 = ptr_add(xr, g * 32);
+            let s0: f32x8 = cast((v << sh24) >> sh24, f32x8) * load_aligned(f32x8, xg);
+            let s1: f32x8 = fma(cast((v << splat(i32x8, 16)) >> sh24, f32x8), load_aligned(f32x8, ptr_add(xg, 8)), s0);
+            let s2: f32x8 = cast((v << splat(i32x8, 8)) >> sh24, f32x8) * load_aligned(f32x8, ptr_add(xg, 16));
+            let s3: f32x8 = fma(cast(v >> sh24, f32x8), load_aligned(f32x8, ptr_add(xg, 24)), s2);
+            a = fma(splat(f32x8, seq_f16(p)), s1 + s3, a);
+            p = ptr_add(p, 34);
+            g += 1;
+        }
+        out[r] = hsum(a);
+        r += 1;
+    }
+}
+
+@inline(never)
+@hot
+@fastmath
+fn matvec_seq(mat: *const WeightMat, x: *const f32, x_sum: *const f32, out: *f32, r0: u64, r1: u64) -> void {
+    var xb: SeqX;
+    let xr: *f32 = &xb.v[0];
+    seq_pack_x(x, xr, mat.cols);
+    let nsb: u64 = mat.cols >> 8;
+    switch mat.kind {
+        case WeightKind.GGUF_Q4_K: { seq_q45_rows(mat.data, xr, x_sum, out, nsb, false, r0, r1); }
+        case WeightKind.GGUF_Q5_K: { seq_q45_rows(mat.data, xr, x_sum, out, nsb, true, r0, r1); }
+        case WeightKind.GGUF_Q6_K: { seq_q6_rows(mat.data, xr, out, nsb, r0, r1); }
+        case WeightKind.GGUF_Q8_0: { seq_q8_rows(mat.data, xr, out, mat.cols >> 5, r0, r1); }
+        default: {}
+    }
+}
+
+struct align(64) SeqX { v: [f32; 16384] }
+
 // Unified single-token GEMV dispatcher
 @inline(always)
 fn matvec_dispatch(
@@ -716,6 +918,7 @@ fn matvec_dispatch(
     x_f32: *const f32, x_bf16: *const bf16, x_sum: *const f32,
     out: *f32, r0: u64, r1: u64,
 ) -> void {
+    if seq_supported(mat.kind, mat.cols) { matvec_seq(mat, x_f32, x_sum, out, r0, r1); return; }
     switch mat.kind {
         case WeightKind.BF16: {
             if !has_bf16_dot() { matvec_fp_rows(mat, x_f32, out, r0, r1); return; }

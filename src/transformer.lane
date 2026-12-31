@@ -865,15 +865,33 @@ fn attn_head_causal(
 struct align(64) SpinBarrier {
     arrived: u64,
     epoch: u64,
+    pad: [u64; 6],
+    next_slice: u64, // next unclaimed slice of the current phase, reset at every barrier
+}
+
+// Matrix phases are cut into SLICES_PER_THREAD * nt slices that threads claim as they become free,
+// so one slow thread (E-core, OS interruption) no longer holds up the barrier behind each phase.
+const SLICES_PER_THREAD: u64 = 4;
+
+@inline(always)
+fn claim_slice(bar: *alias SpinBarrier) -> u64 {
+    return atomic_add(&bar.next_slice, 1, relaxed);
+}
+
+// Start row of slice v when tot rows are split into ns slices of whole 4-row groups
+@inline(always)
+fn slice_row4(tot: u64, v: u64, ns: u64) -> u64 {
+    return (((tot >> 2) * v) / ns) << 2;
 }
 
 @inline(always)
 fn spin_barrier_wait(bar: *alias SpinBarrier, nt: u64, my_epoch: *u64) -> void {
-    if nt <= 1 { return; }
+    if nt <= 1 { atomic_store(&bar.next_slice, 0, relaxed); return; }
     let target: u64 = *my_epoch + 1;
     let prev: u64 = atomic_add(&bar.arrived, 1, acq_rel);
     if prev + 1 == nt {
         atomic_store(&bar.arrived, 0, relaxed);
+        atomic_store(&bar.next_slice, 0, relaxed);
         atomic_store(&bar.epoch, target, release);
     } else {
         while atomic_load(&bar.epoch, acquire) < target {}
@@ -1016,24 +1034,10 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     }
 
     // Precompute per-thread row ranges once outside the layer loop
+    let ns: u64 = select(nt > 1, nt * SLICES_PER_THREAD, 1);
     let q_proj_rows: u64 = select(c.has_gated_attn, c.q_dim * 2, c.q_dim);
     let qkv_tot: u64 = q_proj_rows + c.kv_dim + c.kv_dim;
-    let qkv_r0: u64 = (((qkv_tot >> 2) * wid) / nt) << 2;
-    let qkv_r1: u64 = (((qkv_tot >> 2) * (wid + 1)) / nt) << 2;
-    let q_r0: u64 = qkv_r0;
-    let q_r1: u64 = min(qkv_r1, q_proj_rows);
-    let k_r0: u64 = max(qkv_r0, q_proj_rows);
-    let k_r1: u64 = min(qkv_r1, q_proj_rows + c.kv_dim);
-    let v_r0: u64 = max(qkv_r0, q_proj_rows + c.kv_dim);
-    let v_r1: u64 = min(qkv_r1, qkv_tot);
-
-    let ssm_qkv_r0: u64 = (((c.ssm_qkv_dim >> 2) * wid) / nt) << 2;
-    let ssm_qkv_r1: u64 = (((c.ssm_qkv_dim >> 2) * (wid + 1)) / nt) << 2;
-    let ssm_z_r0: u64 = (((c.ssm_d_inner >> 2) * wid) / nt) << 2;
-    let ssm_z_r1: u64 = (((c.ssm_d_inner >> 2) * (wid + 1)) / nt) << 2;
     let ssm_qg_tot: u64 = c.ssm_qkv_dim + c.ssm_d_inner;
-    let ssm_qg_r0: u64 = (((ssm_qg_tot >> 2) * wid) / nt) << 2;
-    let ssm_qg_r1: u64 = (((ssm_qg_tot >> 2) * (wid + 1)) / nt) << 2;
     let ssm_ab_r0: u64 = (c.ssm_dt_rank * wid) / nt;
     let ssm_ab_r1: u64 = (c.ssm_dt_rank * (wid + 1)) / nt;
     let ssm_ba_r0: u64 = ((c.ssm_dt_rank * 2) * wid) / nt;
@@ -1045,11 +1049,6 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
 
     let dim_r0: u64 = (((c.dim >> 2) * wid) / nt) << 2;
     let dim_r1: u64 = (((c.dim >> 2) * (wid + 1)) / nt) << 2;
-    let ffn_g0: u64 = (ffn_g * wid) / nt;
-    let ffn_g1: u64 = (ffn_g * (wid + 1)) / nt;
-    let ffn_r0: u64 = ffn_g0 << 5;
-    let ffn_r1: u64 = ffn_g1 << 5;
-
     let head_tot: u64 = bt * c.n_heads;
     let kvh_tot: u64 = bt * c.n_kv_heads;
 
@@ -1191,11 +1190,18 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             }
 
             // 2b. Batched linear projections (separate OR Qwen4 fused qkv_gate + beta_alpha!)
-            if lw.ssm_fused_qkv_gate {
-                if ssm_qg_r0 < ssm_qg_r1 { mat_batch_dispatch(&lw.ssm_qkv_gate, s.xb, s.xb_bf16, s.x_sum, s.ssm_qkv_gate_tmp, bt, ssm_qg_tot, ssm_qg_r0, ssm_qg_r1); }
-            } else {
-                if ssm_qkv_r0 < ssm_qkv_r1 { mat_batch_dispatch(&lw.ssm_qkv, s.xb, s.xb_bf16, s.x_sum, s.ssm_qkv, bt, c.ssm_qkv_dim, ssm_qkv_r0, ssm_qkv_r1); }
-                if ssm_z_r0 < ssm_z_r1     { mat_batch_dispatch(&lw.ssm_gate, s.xb, s.xb_bf16, s.x_sum, s.ssm_z, bt, c.ssm_d_inner, ssm_z_r0, ssm_z_r1); }
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                if lw.ssm_fused_qkv_gate {
+                    let g0: u64 = slice_row4(ssm_qg_tot, v, ns); let g1: u64 = slice_row4(ssm_qg_tot, v + 1, ns);
+                    if g0 < g1 { mat_batch_dispatch(&lw.ssm_qkv_gate, s.xb, s.xb_bf16, s.x_sum, s.ssm_qkv_gate_tmp, bt, ssm_qg_tot, g0, g1); }
+                } else {
+                    let g0: u64 = slice_row4(c.ssm_qkv_dim, v, ns); let g1: u64 = slice_row4(c.ssm_qkv_dim, v + 1, ns);
+                    let z0: u64 = slice_row4(c.ssm_d_inner, v, ns); let z1: u64 = slice_row4(c.ssm_d_inner, v + 1, ns);
+                    if g0 < g1 { mat_batch_dispatch(&lw.ssm_qkv, s.xb, s.xb_bf16, s.x_sum, s.ssm_qkv, bt, c.ssm_qkv_dim, g0, g1); }
+                    if z0 < z1 { mat_batch_dispatch(&lw.ssm_gate, s.xb, s.xb_bf16, s.x_sum, s.ssm_z, bt, c.ssm_d_inner, z0, z1); }
+                }
             }
             if lw.ssm_fused_ba {
                 if ssm_ba_r0 < ssm_ba_r1 { mat_batch_dispatch(&lw.ssm_beta_alpha, s.xb, s.xb_bf16, s.x_sum, s.ssm_ba_tmp, bt, c.ssm_dt_rank * 2, ssm_ba_r0, ssm_ba_r1); }
@@ -1333,18 +1339,24 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             spin_barrier_wait(bar, nt, &my_ep);
 
             // 2e. Batched ssm_out projection + Residual Add (OR Hyper-Connection Combine!)
-            if dim_r0 < dim_r1 {
-                mat_batch_dispatch(&lw.ssm_out, s.ssm_out_in, s.xb_bf16, s.x_sum, s.xb2, bt, c.dim, dim_r0, dim_r1);
-                if lw.has_hc {
-                    hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
-                } else {
-                    b = 0;
-                    while b < bt {
-                        let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-                        let src_o: *const f32 = ptr_add(s.xb2, b * c.dim);
-                        var r: u64 = dim_r0;
-                        while r < dim_r1 { dst_x[r] = dst_x[r] + src_o[r]; r += 1; }
-                        b += 1;
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                let d_r0: u64 = slice_row4(c.dim, v, ns);
+                let d_r1: u64 = slice_row4(c.dim, v + 1, ns);
+                if d_r0 < d_r1 {
+                    mat_batch_dispatch(&lw.ssm_out, s.ssm_out_in, s.xb_bf16, s.x_sum, s.xb2, bt, c.dim, d_r0, d_r1);
+                    if lw.has_hc {
+                        hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, d_r0, d_r1);
+                    } else {
+                        b = 0;
+                        while b < bt {
+                            let dst_x: *f32 = ptr_add(s.x, b * c.dim);
+                            let src_o: *const f32 = ptr_add(s.xb2, b * c.dim);
+                            var r: u64 = d_r0;
+                            while r < d_r1 { dst_x[r] = dst_x[r] + src_o[r]; r += 1; }
+                            b += 1;
+                        }
                     }
                 }
             }
@@ -1372,9 +1384,21 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
 
             // 2b. Fused Batch QKV projection (8x BW amortization when bt == 8!)
             let q_dst: *f32 = select(c.has_gated_attn, s.q_full, s.q);
-            if q_r0 < q_r1 { mat_batch_dispatch(&lw.wq, s.xb, s.xb_bf16, s.x_sum, q_dst, bt, q_proj_rows, q_r0, q_r1); }
-            if k_r0 < k_r1 { mat_batch_dispatch(&lw.wk, s.xb, s.xb_bf16, s.x_sum, s.k_cur, bt, c.kv_dim, k_r0 - q_proj_rows, k_r1 - q_proj_rows); }
-            if v_r0 < v_r1 { mat_batch_dispatch(&lw.wv, s.xb, s.xb_bf16, s.x_sum, s.v_cur, bt, c.kv_dim, v_r0 - (q_proj_rows + c.kv_dim), v_r1 - (q_proj_rows + c.kv_dim)); }
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                let qkv_r0: u64 = slice_row4(qkv_tot, v, ns);
+                let qkv_r1: u64 = slice_row4(qkv_tot, v + 1, ns);
+                let q_r0: u64 = qkv_r0;
+                let q_r1: u64 = min(qkv_r1, q_proj_rows);
+                let k_r0: u64 = max(qkv_r0, q_proj_rows);
+                let k_r1: u64 = min(qkv_r1, q_proj_rows + c.kv_dim);
+                let v_r0: u64 = max(qkv_r0, q_proj_rows + c.kv_dim);
+                let v_r1: u64 = min(qkv_r1, qkv_tot);
+                if q_r0 < q_r1 { mat_batch_dispatch(&lw.wq, s.xb, s.xb_bf16, s.x_sum, q_dst, bt, q_proj_rows, q_r0, q_r1); }
+                if k_r0 < k_r1 { mat_batch_dispatch(&lw.wk, s.xb, s.xb_bf16, s.x_sum, s.k_cur, bt, c.kv_dim, k_r0 - q_proj_rows, k_r1 - q_proj_rows); }
+                if v_r0 < v_r1 { mat_batch_dispatch(&lw.wv, s.xb, s.xb_bf16, s.x_sum, s.v_cur, bt, c.kv_dim, v_r0 - (q_proj_rows + c.kv_dim), v_r1 - (q_proj_rows + c.kv_dim)); }
+            }
             spin_barrier_wait(bar, nt, &my_ep);
 
             // 2c. Parallel per-head de-interleave (if gated) + QK-Norm + (Partial) RoPE + KV Cache store
@@ -1443,18 +1467,24 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             spin_barrier_wait(bar, nt, &my_ep);
 
             // 2e. Batch o_proj + Residual Add (OR Hyper-Connection Combine!)
-            if dim_r0 < dim_r1 {
-                mat_batch_dispatch(&lw.wo, s.attn_out, s.xb_bf16, s.x_sum, s.xb2, bt, c.dim, dim_r0, dim_r1);
-                if lw.has_hc {
-                    hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
-                } else {
-                    b = 0;
-                    while b < bt {
-                        let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-                        let src_o: *const f32 = ptr_add(s.xb2, b * c.dim);
-                        var r: u64 = dim_r0;
-                        while r < dim_r1 { dst_x[r] = dst_x[r] + src_o[r]; r += 1; }
-                        b += 1;
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                let d_r0: u64 = slice_row4(c.dim, v, ns);
+                let d_r1: u64 = slice_row4(c.dim, v + 1, ns);
+                if d_r0 < d_r1 {
+                    mat_batch_dispatch(&lw.wo, s.attn_out, s.xb_bf16, s.x_sum, s.xb2, bt, c.dim, d_r0, d_r1);
+                    if lw.has_hc {
+                        hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, d_r0, d_r1);
+                    } else {
+                        b = 0;
+                        while b < bt {
+                            let dst_x: *f32 = ptr_add(s.x, b * c.dim);
+                            let src_o: *const f32 = ptr_add(s.xb2, b * c.dim);
+                            var r: u64 = d_r0;
+                            while r < d_r1 { dst_x[r] = dst_x[r] + src_o[r]; r += 1; }
+                            b += 1;
+                        }
                     }
                 }
             }
@@ -1949,35 +1979,48 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             // 2g. Batch Gate + Up + SwiGLU + prepare hb_bf16 / hb_sum for down_proj!
             let dn_bf16: bool = (bt >= 2 || lw.w_down.kind == WeightKind.BF16);
             let dn_sum: bool = kind_needs_x_sum(lw.w_down.kind);
-            if ffn_r0 < ffn_r1 {
-                mat_batch_dispatch(&lw.w_gate, s.xb, s.xb_bf16, s.x_sum, s.hb_gate, bt, c.ffn_dim, ffn_r0, ffn_r1);
-                mat_batch_dispatch(&lw.w_up,   s.xb, s.xb_bf16, s.x_sum, s.hb_up,   bt, c.ffn_dim, ffn_r0, ffn_r1);
-                b = 0;
-                while b < bt {
-                    let g_p: *f32 = ptr_add(s.hb_gate, b * c.ffn_dim);
-                    let u_p: *const f32 = ptr_add(s.hb_up, b * c.ffn_dim);
-                    var r: u64 = ffn_r0;
-                    while r < ffn_r1 {
-                        g_p[r] = safe_silu(g_p[r]) * u_p[r];
-                        r += 1;
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                let f_g0: u64 = (ffn_g * v) / ns;
+                let f_r0: u64 = f_g0 << 5;
+                let f_r1: u64 = ((ffn_g * (v + 1)) / ns) << 5;
+                if f_r0 < f_r1 {
+                    mat_batch_dispatch(&lw.w_gate, s.xb, s.xb_bf16, s.x_sum, s.hb_gate, bt, c.ffn_dim, f_r0, f_r1);
+                    mat_batch_dispatch(&lw.w_up,   s.xb, s.xb_bf16, s.x_sum, s.hb_up,   bt, c.ffn_dim, f_r0, f_r1);
+                    b = 0;
+                    while b < bt {
+                        let g_p: *f32 = ptr_add(s.hb_gate, b * c.ffn_dim);
+                        let u_p: *const f32 = ptr_add(s.hb_up, b * c.ffn_dim);
+                        var r: u64 = f_r0;
+                        while r < f_r1 {
+                            g_p[r] = safe_silu(g_p[r]) * u_p[r];
+                            r += 1;
+                        }
+                        if dn_bf16 { f32_to_bf16_vec(ptr_add(g_p, f_r0), ptr_add(s.hb_bf16, b * c.ffn_dim + f_r0), f_r1 - f_r0); }
+                        if dn_sum { prepare_x_sums(ptr_add(g_p, f_r0), ptr_add(s.hb_sum, b * ffn_g + f_g0), f_r1 - f_r0); }
+                        b += 1;
                     }
-                    if dn_bf16 { f32_to_bf16_vec(ptr_add(g_p, ffn_r0), ptr_add(s.hb_bf16, b * c.ffn_dim + ffn_r0), ffn_r1 - ffn_r0); }
-                    if dn_sum { prepare_x_sums(ptr_add(g_p, ffn_r0), ptr_add(s.hb_sum, b * ffn_g + ffn_g0), ffn_r1 - ffn_r0); }
-                    b += 1;
                 }
             }
             spin_barrier_wait(bar, nt, &my_ep);
 
             // 2h. Batch down_proj + Residual Add
-            if dim_r0 < dim_r1 {
-                mat_batch_dispatch(&lw.w_down, s.hb_gate, s.hb_bf16, s.hb_sum, s.xb2, bt, c.dim, dim_r0, dim_r1);
-                b = 0;
-                while b < bt {
-                    let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-                    let src_d: *const f32 = ptr_add(s.xb2, b * c.dim);
-                    var r: u64 = dim_r0;
-                    while r < dim_r1 { dst_x[r] = dst_x[r] + src_d[r]; r += 1; }
-                    b += 1;
+            loop {
+                let v: u64 = claim_slice(bar);
+                if v >= ns { break; }
+                let d_r0: u64 = slice_row4(c.dim, v, ns);
+                let d_r1: u64 = slice_row4(c.dim, v + 1, ns);
+                if d_r0 < d_r1 {
+                    mat_batch_dispatch(&lw.w_down, s.hb_gate, s.hb_bf16, s.hb_sum, s.xb2, bt, c.dim, d_r0, d_r1);
+                    b = 0;
+                    while b < bt {
+                        let dst_x: *f32 = ptr_add(s.x, b * c.dim);
+                        let src_d: *const f32 = ptr_add(s.xb2, b * c.dim);
+                        var r: u64 = d_r0;
+                        while r < d_r1 { dst_x[r] = dst_x[r] + src_d[r]; r += 1; }
+                        b += 1;
+                    }
                 }
             }
             spin_barrier_wait(bar, nt, &my_ep);
@@ -2018,10 +2061,14 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             }
             spin_barrier_wait(bar, nt, &my_ep);
         }
-        let lm_r0: u64 = (((c.vocab_size >> 2) * wid) / nt) << 2;
-        let lm_r1: u64 = (((c.vocab_size >> 2) * (wid + 1)) / nt) << 2;
-        if lm_r0 < lm_r1 {
-            mat_batch_dispatch(&mw.lm_head, s.xb, s.xb_bf16, s.x_sum, ctx.all_logits_dst, bt, c.vocab_size, lm_r0, lm_r1);
+        loop {
+            let v: u64 = claim_slice(bar);
+            if v >= ns { break; }
+            let lm_r0: u64 = slice_row4(c.vocab_size, v, ns);
+            let lm_r1: u64 = slice_row4(c.vocab_size, v + 1, ns);
+            if lm_r0 < lm_r1 {
+                mat_batch_dispatch(&mw.lm_head, s.xb, s.xb_bf16, s.x_sum, ctx.all_logits_dst, bt, c.vocab_size, lm_r0, lm_r1);
+            }
         }
     } else if ctx.compute_logits {
         let last_b: u64 = bt - 1;
@@ -2049,10 +2096,14 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
             }
             spin_barrier_wait(bar, nt, &my_ep);
         }
-        let lm_r0: u64 = (((c.vocab_size >> 2) * wid) / nt) << 2;
-        let lm_r1: u64 = (((c.vocab_size >> 2) * (wid + 1)) / nt) << 2;
-        if lm_r0 < lm_r1 {
-            matvec_dispatch(lm_w, s.xb, s.xb_bf16, s.x_sum, s.logits, lm_r0, lm_r1);
+        loop {
+            let v: u64 = claim_slice(bar);
+            if v >= ns { break; }
+            let lm_r0: u64 = slice_row4(c.vocab_size, v, ns);
+            let lm_r1: u64 = slice_row4(c.vocab_size, v + 1, ns);
+            if lm_r0 < lm_r1 {
+                matvec_dispatch(lm_w, s.xb, s.xb_bf16, s.x_sum, s.logits, lm_r0, lm_r1);
+            }
         }
     }
 }
@@ -2071,6 +2122,7 @@ fn transformer_forward_batch(
         var bar: SpinBarrier;
         bar.arrived = 0;
         bar.epoch = 0;
+        bar.next_slice = 0;
         var ctx: ForwardBatchCtx = ForwardBatchCtx {
             mw: mw, s: s, bar: &bar, nt: nt,
             tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
@@ -2099,6 +2151,7 @@ fn transformer_forward_prefill_dflash(
         let is_last: bool = (done + bt == n_tok) && compute_logits;
         var bar: SpinBarrier;
         bar.arrived = 0; bar.epoch = 0;
+        bar.next_slice = 0;
         var ctx: ForwardBatchCtx = ForwardBatchCtx {
             mw: mw, s: s, bar: &bar, nt: nt,
             tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
@@ -2121,6 +2174,7 @@ fn transformer_forward_verify_dflash(
 ) -> void {
     var bar: SpinBarrier;
     bar.arrived = 0; bar.epoch = 0;
+        bar.next_slice = 0;
     var ctx: ForwardBatchCtx = ForwardBatchCtx {
         mw: mw, s: s, bar: &bar, nt: nt,
         tokens: tokens, bt: bt, pos0: pos0,
@@ -2148,6 +2202,7 @@ fn transformer_forward_prefill_mtp(
         var bar: SpinBarrier;
         bar.arrived = 0;
         bar.epoch = 0;
+        bar.next_slice = 0;
         var ctx: ForwardBatchCtx = ForwardBatchCtx {
             mw: mw, s: s, bar: &bar, nt: nt,
             tokens: ptr_add(tokens, done), bt: bt, pos0: pos0 + done,
@@ -2172,6 +2227,7 @@ fn transformer_forward_verify(
     var bar: SpinBarrier;
     bar.arrived = 0;
     bar.epoch = 0;
+        bar.next_slice = 0;
     var ctx: ForwardBatchCtx = ForwardBatchCtx {
         mw: mw, s: s, bar: &bar, nt: nt,
         tokens: tokens, bt: bt, pos0: pos0,
@@ -2201,6 +2257,7 @@ fn mtp_forward_batch(
         var bar: SpinBarrier;
         bar.arrived = 0;
         bar.epoch = 0;
+        bar.next_slice = 0;
         var dst_h: *f32 = null;
         if out_h_dst != null { dst_h = ptr_add(out_h_dst, done * s.mtp_h_dim); }
         var ctx: ForwardBatchCtx = ForwardBatchCtx {

@@ -499,7 +499,7 @@ fn dflash_inject_kv(
         let rem: u64 = n_tok - done;
         let bt: u64 = select(rem >= PREFILL_TILE, PREFILL_TILE, rem);
         var bar: SpinBarrier;
-        bar.arrived = 0; bar.epoch = 0;
+        bar.arrived = 0; bar.epoch = 0; bar.next_slice = 0;
         var ctx: DFlashInjectCtx = DFlashInjectCtx {
             df: df, ds: ds, bar: &bar, nt: nt,
             feats: ptr_add(feats, done * df.n_embd_enc), bt: bt, pos0: pos0 + done,
@@ -907,7 +907,7 @@ fn dflash_draft_block(
     while i < bt { blk_toks[i] = df.mask_token_id; i += 1; }
 
     var bar: SpinBarrier;
-    bar.arrived = 0; bar.epoch = 0;
+    bar.arrived = 0; bar.epoch = 0; bar.next_slice = 0;
     var ctx: DFlashBlockCtx = DFlashBlockCtx {
         mw: mw, df: df, ds: ds, bar: &bar, nt: nt,
         blk_toks: &blk_toks[0], bt: bt, pos0: pos0,

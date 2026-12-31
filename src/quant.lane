@@ -595,9 +595,22 @@ fn prepare_x_sums(x: *const f32, x_sum: *f32, in_dim: u64) -> void {
     }
 }
 
+// True when `dot_bf16` compiles to a real BF16 instruction (AVX512-BF16), false when it is emulated (AVX2).
+// The instruction flushes denormals to zero and the emulation keeps them, so one product tells them apart.
+// Without the instruction this folds to a compile-time `false`.
+@inline(always)
+fn has_bf16_dot() -> bool {
+    let tiny_f: f32 = 1e-39;
+    let one_f: f32 = 1.0;
+    let tiny: bf16x32 = splat(bf16x32, cast(tiny_f, bf16));
+    let one: bf16x32 = splat(bf16x32, cast(one_f, bf16));
+    return hsum(dot_bf16(splat(f32x16, 0.0), tiny, one)) == 0.0;
+}
+
 @inline(always)
 @fastmath
 fn f32_to_bf16_vec(src: *const f32, dst: *bf16, n: u64) -> void {
+    if !has_bf16_dot() { return; } // the F32 kernels never read the BF16 copy
     var i: u64 = 0;
     while i < n {
         let v: f32x16 = load_aligned(f32x16, ptr_add(src, i));
@@ -762,6 +775,168 @@ fn dequant_sb256_to_bf16(kind: WeightKind, row_base: *const u8, sb: u64, dst: *b
             while k < 256 {
                 store_unaligned(ptr_add(dst, k), load_unaligned(bf16x32, ptr_add(src, k)));
                 k += 32;
+            }
+        }
+        default: {}
+    }
+}
+
+// Fast 256-weight super-block dequantizer into F32 (for CPUs without vdpbf16ps)
+@inline(always)
+@fastmath
+fn dequant_sb256_to_f32(kind: WeightKind, row_base: *const u8, sb: u64, dst: *f32) -> void {
+    switch kind {
+        case WeightKind.GGUF_Q4_K: {
+            let blk: *const u8 = ptr_add(row_base, sb * 144);
+            let d: f32 = cast(*cast(blk, *const f16), f32);
+            let dmin: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32);
+            let sc_p: *const u8 = ptr_add(blk, 4);
+            let qs_p: *const u8 = ptr_add(blk, 16);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var c: u64 = 0;
+            while c < 4 {
+                var sc1: u32 = 0; var m1: u32 = 0; var sc2: u32 = 0; var m2: u32 = 0;
+                k4_get_scale_min(c * 2 + 0, sc_p, &sc1, &m1);
+                k4_get_scale_min(c * 2 + 1, sc_p, &sc2, &m2);
+                let vd1: f32x16 = splat(f32x16, d * cast(sc1, f32));
+                let vm1: f32x16 = splat(f32x16, dmin * cast(m1, f32));
+                let vd2: f32x16 = splat(f32x16, d * cast(sc2, f32));
+                let vm2: f32x16 = splat(f32x16, dmin * cast(m2, f32));
+                let q0: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32)), i32x16);
+                let q1: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32 + 16)), i32x16);
+                let cb: u64 = c << 6;
+                store_unaligned(ptr_add(dst, cb + 0),  cast(q0 & mask15, f32x16) * vd1 - vm1);
+                store_unaligned(ptr_add(dst, cb + 16), cast(q1 & mask15, f32x16) * vd1 - vm1);
+                store_unaligned(ptr_add(dst, cb + 32), cast(q0 >> sh4, f32x16) * vd2 - vm2);
+                store_unaligned(ptr_add(dst, cb + 48), cast(q1 >> sh4, f32x16) * vd2 - vm2);
+                c += 1;
+            }
+        }
+        case WeightKind.GGUF_Q5_K: {
+            let blk: *const u8 = ptr_add(row_base, sb * 176);
+            let d: f32 = cast(*cast(blk, *const f16), f32);
+            let dmin: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32);
+            let sc_p: *const u8 = ptr_add(blk, 4);
+            var qh0: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 16)), i32x16);
+            var qh1: i32x16 = cast(load_unaligned(u8x16, ptr_add(blk, 32)), i32x16);
+            let qs_p: *const u8 = ptr_add(blk, 48);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let mask1: i32x16 = splat(i32x16, 1);
+            let mask2: i32x16 = splat(i32x16, 2);
+            let sh2: i32x16 = splat(i32x16, 2);
+            let sh3: i32x16 = splat(i32x16, 3);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var c: u64 = 0;
+            while c < 4 {
+                var sc1: u32 = 0; var m1: u32 = 0; var sc2: u32 = 0; var m2: u32 = 0;
+                k4_get_scale_min(c * 2 + 0, sc_p, &sc1, &m1);
+                k4_get_scale_min(c * 2 + 1, sc_p, &sc2, &m2);
+                let vd1: f32x16 = splat(f32x16, d * cast(sc1, f32));
+                let vm1: f32x16 = splat(f32x16, dmin * cast(m1, f32));
+                let vd2: f32x16 = splat(f32x16, d * cast(sc2, f32));
+                let vm2: f32x16 = splat(f32x16, dmin * cast(m2, f32));
+                let q0: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32)), i32x16);
+                let q1: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, c * 32 + 16)), i32x16);
+                let cb: u64 = c << 6;
+                store_unaligned(ptr_add(dst, cb + 0),  cast((q0 & mask15) | ((qh0 & mask1) << sh4), f32x16) * vd1 - vm1);
+                store_unaligned(ptr_add(dst, cb + 16), cast((q1 & mask15) | ((qh1 & mask1) << sh4), f32x16) * vd1 - vm1);
+                store_unaligned(ptr_add(dst, cb + 32), cast((q0 >> sh4)   | ((qh0 & mask2) << sh3), f32x16) * vd2 - vm2);
+                store_unaligned(ptr_add(dst, cb + 48), cast((q1 >> sh4)   | ((qh1 & mask2) << sh3), f32x16) * vd2 - vm2);
+                qh0 = qh0 >> sh2; qh1 = qh1 >> sh2;
+                c += 1;
+            }
+        }
+        case WeightKind.GGUF_Q6_K: {
+            let blk: *const u8 = ptr_add(row_base, sb * 210);
+            let d: f32 = cast(*cast(ptr_add(blk, 208), *const f16), f32);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let mask3: i32x16 = splat(i32x16, 3);
+            let sh2: i32x16 = splat(i32x16, 2);
+            let sh4: i32x16 = splat(i32x16, 4);
+            let sh6: i32x16 = splat(i32x16, 6);
+            let v32: i32x16 = splat(i32x16, 32);
+            var h: u64 = 0;
+            while h < 2 {
+                let ql_h: *const u8 = ptr_add(blk, h * 64);
+                let qh_h: *const u8 = ptr_add(blk, 128 + h * 32);
+                let sc_h: *const u8 = ptr_add(blk, 192 + h * 8);
+                let db: u64 = h << 7;
+                var is_i: u64 = 0;
+                while is_i < 2 {
+                    let lo: u64 = is_i << 4;
+                    let ql0: i32x16 = cast(load_unaligned(u8x16, ptr_add(ql_h, lo)), i32x16);
+                    let ql1: i32x16 = cast(load_unaligned(u8x16, ptr_add(ql_h, 32 + lo)), i32x16);
+                    let qhv: i32x16 = cast(load_unaligned(u8x16, ptr_add(qh_h, lo)), i32x16);
+                    store_unaligned(ptr_add(dst, db + lo + 0),  cast(((ql0 & mask15) | ((qhv & mask3) << sh4)) - v32, f32x16) * splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 0])));
+                    store_unaligned(ptr_add(dst, db + lo + 32), cast(((ql1 & mask15) | (((qhv >> sh2) & mask3) << sh4)) - v32, f32x16) * splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 2])));
+                    store_unaligned(ptr_add(dst, db + lo + 64), cast(((ql0 >> sh4)   | (((qhv >> sh4) & mask3) << sh4)) - v32, f32x16) * splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 4])));
+                    store_unaligned(ptr_add(dst, db + lo + 96), cast(((ql1 >> sh4)   | (((qhv >> sh6) & mask3) << sh4)) - v32, f32x16) * splat(f32x16, d * sign_ext_i8_to_f32(sc_h[is_i + 6])));
+                    is_i += 1;
+                }
+                h += 1;
+            }
+        }
+        case WeightKind.GGUF_Q8_0: {
+            let sh24: i32x16 = splat(i32x16, 24);
+            let g_base: u64 = sb << 3;
+            var g: u64 = 0;
+            while g < 8 {
+                let blk: *const u8 = ptr_add(row_base, (g_base + g) * 34);
+                let sc: f32x16 = splat(f32x16, cast(*cast(blk, *const f16), f32));
+                let q0: i32x16 = (cast(load_unaligned(u8x16, ptr_add(blk, 2)), i32x16) << sh24) >> sh24;
+                let q1: i32x16 = (cast(load_unaligned(u8x16, ptr_add(blk, 18)), i32x16) << sh24) >> sh24;
+                let ob: u64 = g << 5;
+                store_unaligned(ptr_add(dst, ob + 0),  cast(q0, f32x16) * sc);
+                store_unaligned(ptr_add(dst, ob + 16), cast(q1, f32x16) * sc);
+                g += 1;
+            }
+        }
+        case WeightKind.GGUF_IQ4_XS: {
+            let blk: *const u8 = ptr_add(row_base, sb * 136);
+            let d: f32 = cast(*cast(blk, *const f16), f32);
+            let sh_bits: u32 = cast(*cast(ptr_add(blk, 2), *const u16), u32);
+            let sl_p: *const u8 = ptr_add(blk, 4);
+            let qs_p: *const u8 = ptr_add(blk, 8);
+            let mask15: i32x16 = splat(i32x16, 15);
+            let sh4: i32x16 = splat(i32x16, 4);
+            var ib: u64 = 0;
+            while ib < 8 {
+                let lo4: u32 = (cast(sl_p[ib >> 1], u32) >> cast((ib & 1) << 2, u32)) & 15;
+                let hi2: u32 = (sh_bits >> cast(ib << 1, u32)) & 3;
+                let ls: i32 = cast(lo4 | (hi2 << 4), i32) - 32;
+                let dl: f32x16 = splat(f32x16, d * cast(ls, f32));
+                let bv: i32x16 = cast(load_unaligned(u8x16, ptr_add(qs_p, ib << 4)), i32x16);
+                let ob: u64 = ib << 5;
+                store_unaligned(ptr_add(dst, ob + 0),  iq4nl_lookup16(bv & mask15) * dl);
+                store_unaligned(ptr_add(dst, ob + 16), iq4nl_lookup16(bv >> sh4) * dl);
+                ib += 1;
+            }
+        }
+        case WeightKind.F16: {
+            let src: *const f16 = cast(ptr_add(row_base, sb * 512), *const f16);
+            var k: u64 = 0;
+            while k < 256 {
+                let v: f32x16 = cast(load_unaligned(f16x16, ptr_add(src, k)), f32x16);
+                store_unaligned(ptr_add(dst, k), v);
+                k += 16;
+            }
+        }
+        case WeightKind.F32: {
+            let src: *const f32 = cast(ptr_add(row_base, sb * 1024), *const f32);
+            var k: u64 = 0;
+            while k < 256 {
+                let v: f32x16 = load_unaligned(f32x16, ptr_add(src, k));
+                store_unaligned(ptr_add(dst, k), v);
+                k += 16;
+            }
+        }
+        case WeightKind.BF16: {
+            let src: *const bf16 = cast(ptr_add(row_base, sb * 512), *const bf16);
+            var k: u64 = 0;
+            while k < 256 {
+                store_unaligned(ptr_add(dst, k), cast(load_unaligned(bf16x16, ptr_add(src, k)), f32x16));
+                k += 16;
             }
         }
         default: {}

@@ -24,6 +24,7 @@ lane-llm/
    - Adding Qwen3-1.7B, Qwen3-4B, Qwen3-8B, or Llama-3 requires **zero recompilation**!
 2. **True Batch Prefill GEMM (Multi-Token Parallelism)**:
    - During prompt prefill (`seq_len = B` tokens), instead of running `B` sequential GEMVs (memory-bound at ~50–150 tok/s), `lane-llm` packs `[B, in_dim]` activations and computes **`[B, out_dim] = [B, in_dim] × W^T`** in tiled `dot_bf16` (`vdpbf16ps`) / Q4/Q8 batches across all threads!
+   - Without a BF16 dot instruction (AVX2 builds, detected by `has_bf16_dot()` in `quant.lane`), `mat_batch_quant_f32` does the same in F32 and the BF16 activation copies are skipped.
    - Weight reads are amortized `B`-fold across prompt tokens -> **5x–15x faster Prefill (500–1,500+ tok/s on 0.6B!)**!
 3. **Multi-Precision Weights (`WeightMat` tagged descriptor)**:
    - Uniform `WeightMat { kind: WeightKind, data: *const u8, rows: u64, cols: u64 }` supports:

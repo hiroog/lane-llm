@@ -42,6 +42,7 @@ fn rmsnorm_prepare(
         i += 16;
     }
     let inv_v: f32x16 = splat(f32x16, 1.0 / sqrt(hsum(acc) / cast(n, f32) + eps));
+    let use_bf16: bool = need_bf16 && has_bf16_dot();
     let n_groups: u64 = n >> 5;
     var g: u64 = 0;
     while g < n_groups {
@@ -50,7 +51,7 @@ fn rmsnorm_prepare(
         let y1: f32x16 = load_aligned(f32x16, ptr_add(x, base + 16)) * inv_v * load_16_f32(w.kind, w.data, base + 16);
         store_aligned(ptr_add(out_f32, base), y0);
         store_aligned(ptr_add(out_f32, base + 16), y1);
-        if need_bf16 {
+        if use_bf16 {
             store_aligned(ptr_add(out_bf16, base), cast(y0, bf16x16));
             store_aligned(ptr_add(out_bf16, base + 16), cast(y1, bf16x16));
         }

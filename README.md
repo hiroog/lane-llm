@@ -11,18 +11,18 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 | Model | Architecture | Quant | Active Size | Init (`mmap`) | **128-tok Batch Prefill** | **128-tok Decode** | Eff. DDR5 BW |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Qwen3-0.6B** | Dense GQA | `Q4_1` (12T) | 372 MB | 114 ms | **410.4 tok/s** | **108.9 tok/s** | 40.6 GB/s |
-| **Qwen3-4B** | Dense GQA | `Q4_K_M` | 2,487 MB | 18 ms | — | **16.1 tok/s** | 40.1 GB/s |
-| **Qwen3-8B** | Dense GQA | `Q4_K_M` (12T) | 4,734 MB | 22 ms | **43.5 tok/s** | **8.5 tok/s** | 40.2 GB/s |
-| **Qwen3.5-0.8B** | Hybrid SSM+Attn | `Q4_K_M` | 510 MB | 11 ms | — | **81.4 tok/s** | 41.5 GB/s |
-| **Qwen3.5-2B** | Hybrid SSM+Attn | `Q4_K_M` | 1,210 MB | 14 ms | — | **29.8 tok/s** | 36.1 GB/s |
-| **Qwen3.5-4B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 2,608 MB | 18 ms | **96.4 tok/s** | **14.9 tok/s** | 38.9 GB/s |
-| **Qwen3.5-9B** | Hybrid SSM+Attn | `Q4_K_M` | 5,280 MB | 24 ms | — | **7.8 tok/s** | 41.2 GB/s |
+| **Qwen3-4B** | Dense GQA | `Q4_K_M` (12T) | 2,487 MB | 18 ms | **112.8 tok/s** | **19.3 tok/s** | 48.0 GB/s |
+| **Qwen3-8B** | Dense GQA | `Q4_K_M` (12T) | 4,734 MB | 22 ms | **49.3 tok/s** | **10.5 tok/s** | 49.0 GB/s |
+| **Qwen3.5-0.8B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 510 MB | 11 ms | **744.0 tok/s** | **88.5 tok/s** | 46.0 GB/s |
+| **Qwen3.5-2B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 1,210 MB | 14 ms | **252.6 tok/s** | **38.1 tok/s** | 48.3 GB/s |
+| **Qwen3.5-4B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 2,608 MB | 18 ms | **109.0 tok/s** | **17.4 tok/s** | 47.5 GB/s |
+| **Qwen3.5-9B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 5,280 MB | 24 ms | **49.4 tok/s** | **9.5 tok/s** | 48.2 GB/s |
 | **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **82.2 tok/s** | **15.4 tok/s** | 40.6 GB/s |
 | **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **46.3 ms** | **71.9 tok/s** | **13.4 tok/s** | **42.1 GB/s** |
 
-### AVX2 CPUs (no `vdpbf16ps`): Batch Prefill
+### AVX2 CPUs (no `vdpbf16ps`)
 
-128-token prefill, built with `.\build.cmd x86-64-v3`, before → after the F32 batch kernel (best of 4 passes, except the single-pass "before" values of Qwen3-4B; plain decode speed is unchanged):
+128-token prefill, built with `.\build.cmd x86-64-v3`, before → after the F32 batch kernel (best of 4 passes, except the single-pass "before" values of Qwen3-4B):
 
 | Model | Ryzen 9 3950X (16T) | Core i7-13700 (`--threads 8`) |
 | :--- | ---: | ---: |
@@ -30,7 +30,14 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 | **Qwen3.5-4B** `Q4_K_M` | 12.9 → **105 tok/s** | **78 tok/s** |
 | **Qwen4-35B-A3B** `UD-Q4_K_M` | 12.0 → **69 tok/s** | **68 tok/s** |
 
-On CPUs with P-cores and E-cores, set `--threads` to the number of P-cores: the default of 12 threads waits for the slower E-cores (i7-13700: 75 vs 106 tok/s).
+128-token decode, before → after the sequential decode kernels and work claiming:
+
+| Model | Ryzen 9 3950X (16T) | Core i7-13700 (default 12T) |
+| :--- | ---: | ---: |
+| **Qwen3-4B** `Q4_K_M` | 13.3 → **15.3 tok/s** | **~22 tok/s** |
+| **Qwen3.5-4B** `Q4_K_M` | 12.2 → **13.8 tok/s** | **~20 tok/s** |
+
+The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--threads 8` before this change; its results vary by about 10–30% between runs.
 
 ### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)
 
@@ -49,6 +56,8 @@ On CPUs with P-cores and E-cores, set `--threads` to the number of P-cores: the 
    - Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` directly off `mmap` with automatic multi-shard discovery (`-00001-of-0000N.gguf` → ~46 ms startup).
 2. **Zen 5 AVX-512 / BF16 Turbo Kernels**:
    - **Turbo Prefill & Verify (`vdpbf16ps`)**: On-the-fly super-block dequantization into L1-resident BF16 paired with 16/8/5/4/3/2-token `dot_bf16` super-kernels + exact F32 AVX-512 `mat_batch_f16_rows` for F16 Hyper-Connections.
+   - **Sequential Decode Kernels (`matvec_seq`)**: `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` weights are read as one stream per thread with a 2 KB prefetch, reaching about 48 of the ~50 GB/s a Ryzen 7 9700X can read.
+   - **Work Claiming**: Matrix phases are cut into 4 slices per thread that threads claim as they become free, so a slow core no longer holds up every barrier.
    - **Fine-Grained Row-Parallel MoE Verify (`bt <= 8`)**: Splits every active expert across all threads (32-row chunks for Gate/Up + disjoint columns for Down), eliminating load imbalance on small speculative verify batches!
    - **AVX2 Batch Kernel**: CPUs without `vdpbf16ps` dequantize to F32 once per 64 tokens and run a 3-row × 4-token FMA kernel. The choice follows `--march` automatically, and batch results match token-by-token results to about 1e-6.
 3. **Dual Speculative Decoding Backends (`v0.7`–`v0.8`)**:

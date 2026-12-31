@@ -17,6 +17,7 @@ GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 
 GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
@@ -78,6 +79,19 @@ def make_quant_and_f32_pair(ggml_type: int, rows: int, cols: int, rng: random.Ra
     """Generate non-trivial randomized quantized blocks AND their exact llama.cpp F32 dequantization."""
     q_out = bytearray()
     f_out = bytearray()
+
+    if ggml_type in (GGML_TYPE_F16, GGML_TYPE_BF16):
+        for _ in range(rows * cols):
+            f32 = struct.pack("<f", rng.uniform(-0.04, 0.04))
+            if ggml_type == GGML_TYPE_BF16:
+                raw = f32[2:]
+                f32 = b"\x00\x00" + raw
+            else:
+                raw = struct.pack("<e", struct.unpack("<f", f32)[0])
+                f32 = struct.pack("<f", struct.unpack("<e", raw)[0])
+            q_out.extend(raw)
+            f_out.extend(f32)
+        return bytes(q_out), bytes(f_out)
 
     if ggml_type == GGML_TYPE_Q4_0:
         for _ in range(rows * (cols // 32)):
@@ -374,6 +388,34 @@ def test_quant_exact(exe: Path, td: Path, label: str, wtype: int, emb_type: int,
     print(f"PASS {label:12s} | 1-tok max_err={diff1:.2e} (top={q_top1}) | batch9 rel_err={rel9:.2e} (top={q_top9})")
 
 
+def run_info(exe: Path, gguf: Path, *flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(exe), "--gguf", str(gguf), "--gguf-info", *flags], capture_output=True, text=True, encoding="utf-8")
+
+
+def test_on_the_fly_quant(exe: Path, td: Path) -> None:
+    """--q8/--q4 convert F32/F16/BF16 weights, and refuse weights that are already quantized."""
+    for label in ("F16", "BF16"):
+        # The F32 reference holds the same values, so converting either file must give the same model
+        for flag in ("--q8", "--q4"):
+            logits = []
+            for path in (td / f"quant_{label}.gguf", td / f"ref_{label}.gguf"):
+                r = run_info(exe, path, flag)
+                assert r.returncode == 0, f"{path.name} {flag} failed:\n{r.stdout}\n{r.stderr}"
+                logits.append(parse_logits(r.stdout, "GGUF forward"))
+            assert logits[0] == logits[1], f"{label} {flag}: {logits[0]} vs F32 {logits[1]}"
+        base = parse_logits(run_info(exe, td / f"quant_{label}.gguf").stdout, "GGUF forward")[1]
+        q8 = parse_logits(run_info(exe, td / f"quant_{label}.gguf", "--q8").stdout, "GGUF forward")[1]
+        err = max(abs(a - b) for a, b in zip(base, q8)) / max(max(abs(x) for x in base), 1.0)
+        assert err < 0.05, f"{label} --q8 is far from the unquantized logits: {q8} vs {base}"
+        print(f"PASS {label:12s} | --q8/--q4 match the F32 source | --q8 rel_err={err:.2e}")
+
+    for label in ("Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "Q4_K_M_mix", "IQ4_XS_NL", "F16_Q8_mix"):
+        for flag in ("--q8", "--q4"):
+            r = run_info(exe, td / f"quant_{label}.gguf", flag)
+            assert r.returncode == 1 and "already quantized" in r.stdout, f"{label} {flag}: exit {r.returncode}\n{r.stdout}"
+    print("PASS --q8/--q4    | refused with a message for already quantized weights")
+
+
 def test_gpt2_bpe(exe: Path, td: Path) -> None:
     pfile = td / "bpe_prompt.txt"
     text = "Hello World こんにちは!"
@@ -409,6 +451,10 @@ def main() -> None:
         test_quant_exact(exe, td, "Q6_K", GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K)
         test_quant_exact(exe, td, "Q4_K_M_mix", GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K)
         test_quant_exact(exe, td, "IQ4_XS_NL", GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0)
+        test_quant_exact(exe, td, "F16", GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16)
+        test_quant_exact(exe, td, "BF16", GGML_TYPE_BF16, GGML_TYPE_BF16, GGML_TYPE_BF16)
+        test_quant_exact(exe, td, "F16_Q8_mix", GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_Q8_0)
+        test_on_the_fly_quant(exe, td)
         test_gpt2_bpe(exe, td)
     print("ALL GGUF K-QUANT, IQ4 & GPT-2 BPE TESTS PASSED!")
 

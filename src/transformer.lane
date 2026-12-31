@@ -1478,27 +1478,10 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
                 }
             }
             if c.ple_layer >= 0 {
-                let eos: u32 = c.ple_eos_token_id;
-                let t0: u32 = ctx.tokens[b];
                 let p1: u32 = select(b >= 1, ctx.tokens[b - 1], s.ple_prev_toks[1]);
                 let p2: u32 = select(b >= 2, ctx.tokens[b - 2], select(b == 1, s.ple_prev_toks[1], s.ple_prev_toks[0]));
-                let cut1: bool = (p1 == eos);
-                let c1: u64 = cast(select(cut1, eos, p1), u64);
-                let cut2: bool = (cut1 || p2 == eos);
-                let c2: u64 = cast(select(cut2, eos, p2), u64);
-                let m2: u64 = (cast(t0, u64) * c.ple_multipliers[0]) ^ (c1 * c.ple_multipliers[1]);
-                let m3: u64 = m2 ^ (c2 * c.ple_multipliers[2]);
                 let ple_dst: *f32 = ptr_add(s.ple_emb, b * c.dim);
-                let per_g: u64 = c.ple_heads_per_ngram;
-                var g_i: u64 = 0;
-                while g_i < per_g {
-                    let r2: u64 = (m2 % c.ple_head_vocab_sizes[g_i]) + c.ple_head_offsets[g_i];
-                    dequant_row_to_f32(&mw.per_layer_tok_embd, r2, ptr_add(ple_dst, g_i * c.ple_head_dim));
-                    let h3: u64 = per_g + g_i;
-                    let r3: u64 = (m3 % c.ple_head_vocab_sizes[h3]) + c.ple_head_offsets[h3];
-                    dequant_row_to_f32(&mw.per_layer_tok_embd, r3, ptr_add(ple_dst, h3 * c.ple_head_dim));
-                    g_i += 1;
-                }
+                ple_embed_token(mw, ctx.tokens[b], p1, p2, ple_dst);
                 f32_to_bf16_vec(ple_dst, ptr_add(s.ple_emb_bf16, b * c.dim), c.dim);
             }
             b += nt;
@@ -2152,10 +2135,13 @@ fn gpu_host_moe(raw: *u8, layer: u64, x: *f32, bt: u64) -> void {
     let ctx: *GpuHostCtx = cast(raw, *GpuHostCtx);
     let c: *const ModelConfig = &ctx.mw.cfg;
     let s: *RunState = ctx.s;
+    // moe_block works on s.x, or s.hc_res with hyper-connections
     let own_x: *f32 = s.x;
+    let own_hc: *f32 = s.hc_res;
+    let x_dim: u64 = c.dim * max(c.hc_mult, 1);
     var done: u64 = 0;
     while done < bt {
-        s.x = ptr_add(x, done * c.dim);
+        if c.hc_mult > 1 { s.hc_res = ptr_add(x, done * x_dim); } else { s.x = ptr_add(x, done * x_dim); }
         ctx.layer = layer;
         ctx.bt = min(bt - done, PREFILL_TILE);
         spin_barrier_wait(ctx.bar, ctx.nt, &ctx.epoch);
@@ -2163,6 +2149,7 @@ fn gpu_host_moe(raw: *u8, layer: u64, x: *f32, bt: u64) -> void {
         done += ctx.bt;
     }
     s.x = own_x;
+    s.hc_res = own_hc;
 }
 
 fn gpu_host_worker(raw: *u8, wid: u64) -> void {

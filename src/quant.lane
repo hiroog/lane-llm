@@ -995,3 +995,25 @@ fn dequant_sb256_to_f32(kind: WeightKind, row_base: *const u8, sb: u64, dst: *f3
         default: {}
     }
 }
+
+// Qwen4 n-gram embedding of token t0, which follows p2, p1: dst [dim] is joined from hashed rows of per_layer_tok_embd
+fn ple_embed_token(mw: *const ModelWeights, t0: u32, p1: u32, p2: u32, dst: *f32) -> void {
+    let c: *const ModelConfig = &mw.cfg;
+    let eos: u32 = c.ple_eos_token_id;
+    let cut1: bool = (p1 == eos);
+    let c1: u64 = cast(select(cut1, eos, p1), u64);
+    let cut2: bool = (cut1 || p2 == eos);
+    let c2: u64 = cast(select(cut2, eos, p2), u64);
+    let m2: u64 = (cast(t0, u64) * c.ple_multipliers[0]) ^ (c1 * c.ple_multipliers[1]);
+    let m3: u64 = m2 ^ (c2 * c.ple_multipliers[2]);
+    let per_g: u64 = c.ple_heads_per_ngram;
+    var g_i: u64 = 0;
+    while g_i < per_g {
+        let r2: u64 = (m2 % c.ple_head_vocab_sizes[g_i]) + c.ple_head_offsets[g_i];
+        dequant_row_to_f32(&mw.per_layer_tok_embd, r2, ptr_add(dst, g_i * c.ple_head_dim));
+        let h3: u64 = per_g + g_i;
+        let r3: u64 = (m3 % c.ple_head_vocab_sizes[h3]) + c.ple_head_offsets[h3];
+        dequant_row_to_f32(&mw.per_layer_tok_embd, r3, ptr_add(dst, h3 * c.ple_head_dim));
+        g_i += 1;
+    }
+}

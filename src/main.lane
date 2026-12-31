@@ -772,6 +772,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         var b9: [u32; 9];
         var bk: u64 = 0;
         while bk < 9 { b9[bk] = cast(bk % mw.cfg.vocab_size, u32); bk += 1; }
+        run_state_reset_recurrent(&state);
         transformer_forward_batch(&mw, &state, &pool, nt, &b9[0], 9, 0, true);
         let top_b: u32 = sample_argmax(state.logits, mw.cfg.vocab_size);
         printf("GGUF batch9 OK: top_id=%u logits4=[%.5f,%.5f,%.5f,%.5f]\n",
@@ -808,6 +809,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
         var k: u64 = 0;
         while k < 128 { bench_ids[k] = cast((k * 131 + 17) % mw.cfg.vocab_size, u32); k += 1; }
         let t_pf0: f64 = time_now_ms();
+        run_state_reset_recurrent(&state);
         transformer_forward_batch(&mw, &state, &pool, nt, &bench_ids[0], 128, 0, true);
         let pf_ms: f64 = time_now_ms() - t_pf0;
 

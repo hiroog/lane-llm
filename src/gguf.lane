@@ -192,6 +192,7 @@ fn gguf_layer_name(layer: u64, suffix: *const u8) -> ByteBuf {
 }
 
 fn gguf_bind_mat(
+    exact: bool,
     entries: *const GgufTensorEntry, n_tensors: u64,
     name: *const u8, rows: u64, cols: u64,
 ) -> WeightMat {
@@ -206,6 +207,7 @@ fn gguf_bind_mat(
         data: te.data_ptr,
         rows: rows,
         cols: cols,
+        exact: exact,
     };
 }
 
@@ -551,12 +553,14 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
 
     // 3. Bind global & per-layer tensors
     let cfg: *const ModelConfig = &mw.cfg;
+    // Rounding to BF16 can flip which experts a token picks, and the error then grows from token to token
+    let exact: bool = cfg.n_experts > 0;
     let hc_dim: u64 = cfg.hc_mult * cfg.dim;
-    mw.embed_tokens = gguf_bind_mat(entries, total_tensors, "token_embd.weight", cfg.vocab_size, cfg.dim);
+    mw.embed_tokens = gguf_bind_mat(exact, entries, total_tensors, "token_embd.weight", cfg.vocab_size, cfg.dim);
     if cfg.hc_mult > 1 {
         mw.hc_head_norm = gguf_bind_norm(entries, total_tensors, "output_hc_norm.weight", hc_dim);
-        mw.hc_head_down = gguf_bind_mat(entries, total_tensors, "output_hc_down.weight", cfg.hc_low_rank, hc_dim);
-        mw.hc_head_up   = gguf_bind_mat(entries, total_tensors, "output_hc_up.weight", hc_dim, cfg.hc_low_rank);
+        mw.hc_head_down = gguf_bind_mat(exact, entries, total_tensors, "output_hc_down.weight", cfg.hc_low_rank, hc_dim);
+        mw.hc_head_up   = gguf_bind_mat(exact, entries, total_tensors, "output_hc_up.weight", hc_dim, cfg.hc_low_rank);
     } else {
         mw.final_norm = gguf_bind_norm(entries, total_tensors, "output_norm.weight", cfg.dim);
     }
@@ -571,6 +575,7 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             kind: ggml_to_weight_kind(ple_te.ggml_type),
             data: ple_te.data_ptr,
             rows: ple_te.dim1, cols: ple_te.dim0,
+            exact: exact,
         };
     }
 
@@ -581,6 +586,7 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             kind: ggml_to_weight_kind(lm_te.ggml_type),
             data: lm_te.data_ptr,
             rows: cfg.vocab_size, cols: cfg.dim,
+            exact: exact,
         };
     } else {
         mw.lm_head = mw.embed_tokens;
@@ -609,11 +615,11 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             var n_hfd: ByteBuf = gguf_layer_name(l, "hc_ffn_down_inject.weight");
             var n_hfu: ByteBuf = gguf_layer_name(l, "hc_ffn_up.weight");
             mw.layers[l].hc_attn_norm        = gguf_bind_norm(entries, total_tensors, n_han.data, hc_dim);
-            mw.layers[l].hc_attn_down_inject = gguf_bind_mat(entries, total_tensors,  n_had.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
-            mw.layers[l].hc_attn_up          = gguf_bind_mat(entries, total_tensors,  n_hau.data, hc_dim, cfg.hc_low_rank);
+            mw.layers[l].hc_attn_down_inject = gguf_bind_mat(exact, entries, total_tensors,  n_had.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
+            mw.layers[l].hc_attn_up          = gguf_bind_mat(exact, entries, total_tensors,  n_hau.data, hc_dim, cfg.hc_low_rank);
             mw.layers[l].hc_ffn_norm         = gguf_bind_norm(entries, total_tensors, n_hfn.data, hc_dim);
-            mw.layers[l].hc_ffn_down_inject  = gguf_bind_mat(entries, total_tensors,  n_hfd.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
-            mw.layers[l].hc_ffn_up           = gguf_bind_mat(entries, total_tensors,  n_hfu.data, hc_dim, cfg.hc_low_rank);
+            mw.layers[l].hc_ffn_down_inject  = gguf_bind_mat(exact, entries, total_tensors,  n_hfd.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
+            mw.layers[l].hc_ffn_up           = gguf_bind_mat(exact, entries, total_tensors,  n_hfu.data, hc_dim, cfg.hc_low_rank);
             bytebuf_destroy(&n_han); bytebuf_destroy(&n_had); bytebuf_destroy(&n_hau);
             bytebuf_destroy(&n_hfn); bytebuf_destroy(&n_hfd); bytebuf_destroy(&n_hfu);
         } else {
@@ -635,8 +641,8 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             var n_pnq: ByteBuf = gguf_layer_name(l, "ple_norm_query.weight");
             var n_pnc: ByteBuf = gguf_layer_name(l, "ple_norm_conv.weight");
             var n_pc: ByteBuf  = gguf_layer_name(l, "ple_conv1d.weight");
-            mw.layers[l].ple_key        = gguf_bind_mat(entries, total_tensors,  n_pk.data,  hc_dim, cfg.dim);
-            mw.layers[l].ple_value      = gguf_bind_mat(entries, total_tensors,  n_pv.data,  cfg.dim, cfg.dim);
+            mw.layers[l].ple_key        = gguf_bind_mat(exact, entries, total_tensors,  n_pk.data,  hc_dim, cfg.dim);
+            mw.layers[l].ple_value      = gguf_bind_mat(exact, entries, total_tensors,  n_pv.data,  cfg.dim, cfg.dim);
             mw.layers[l].ple_norm_key   = gguf_bind_norm(entries, total_tensors, n_pnk.data, hc_dim);
             mw.layers[l].ple_norm_query = gguf_bind_norm(entries, total_tensors, n_pnq.data, hc_dim);
             mw.layers[l].ple_norm_conv  = gguf_bind_norm(entries, total_tensors, n_pnc.data, hc_dim);
@@ -672,10 +678,11 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
                 mw.layers[l].ssm_qkv_gate = WeightMat {
                     kind: ggml_to_weight_kind(qg_te.ggml_type), data: qg_te.data_ptr,
                     rows: cfg.ssm_qkv_dim + cfg.ssm_d_inner, cols: cfg.dim,
+                    exact: exact,
                 };
             } else {
-                mw.layers[l].ssm_qkv  = gguf_bind_mat(entries, total_tensors, n_sqkv.data, cfg.ssm_qkv_dim, cfg.dim);
-                mw.layers[l].ssm_gate = gguf_bind_mat(entries, total_tensors, n_sg.data,   cfg.ssm_d_inner, cfg.dim);
+                mw.layers[l].ssm_qkv  = gguf_bind_mat(exact, entries, total_tensors, n_sqkv.data, cfg.ssm_qkv_dim, cfg.dim);
+                mw.layers[l].ssm_gate = gguf_bind_mat(exact, entries, total_tensors, n_sg.data,   cfg.ssm_d_inner, cfg.dim);
             }
             var ba_ok: bool = false;
             let ba_te: GgufTensorEntry = gguf_find_tensor(entries, total_tensors, n_sba.data, &ba_ok);
@@ -684,16 +691,17 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
                 mw.layers[l].ssm_beta_alpha = WeightMat {
                     kind: ggml_to_weight_kind(ba_te.ggml_type), data: ba_te.data_ptr,
                     rows: cfg.ssm_dt_rank * 2, cols: cfg.dim,
+                    exact: exact,
                 };
             } else {
-                mw.layers[l].ssm_alpha = gguf_bind_mat(entries, total_tensors, n_sa.data, cfg.ssm_dt_rank, cfg.dim);
-                mw.layers[l].ssm_beta  = gguf_bind_mat(entries, total_tensors, n_sb.data, cfg.ssm_dt_rank, cfg.dim);
+                mw.layers[l].ssm_alpha = gguf_bind_mat(exact, entries, total_tensors, n_sa.data, cfg.ssm_dt_rank, cfg.dim);
+                mw.layers[l].ssm_beta  = gguf_bind_mat(exact, entries, total_tensors, n_sb.data, cfg.ssm_dt_rank, cfg.dim);
             }
             mw.layers[l].ssm_conv1d  = gguf_bind_norm(entries, total_tensors, n_sc.data,  cfg.ssm_qkv_dim * cfg.ssm_conv_kernel);
             mw.layers[l].ssm_a       = gguf_bind_norm(entries, total_tensors, n_sA.data,  cfg.ssm_dt_rank);
             mw.layers[l].ssm_dt_bias = gguf_bind_norm(entries, total_tensors, n_sdt.data, cfg.ssm_dt_rank);
             mw.layers[l].ssm_norm    = gguf_bind_norm(entries, total_tensors, n_sn.data,  cfg.ssm_head_v_dim);
-            mw.layers[l].ssm_out     = gguf_bind_mat(entries, total_tensors,  n_so.data,  cfg.dim, cfg.ssm_d_inner);
+            mw.layers[l].ssm_out     = gguf_bind_mat(exact, entries, total_tensors,  n_so.data,  cfg.dim, cfg.ssm_d_inner);
 
             bytebuf_destroy(&n_sqg); bytebuf_destroy(&n_sqkv); bytebuf_destroy(&n_sg);
             bytebuf_destroy(&n_sba); bytebuf_destroy(&n_sa); bytebuf_destroy(&n_sb);
@@ -709,10 +717,10 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
 
             let q_rows: u64 = select(cfg.has_gated_attn, cfg.q_dim * 2, cfg.q_dim);
-            mw.layers[l].wq = gguf_bind_mat(entries, total_tensors, n_wq.data, q_rows, cfg.dim);
-            mw.layers[l].wk = gguf_bind_mat(entries, total_tensors, n_wk.data, cfg.kv_dim, cfg.dim);
-            mw.layers[l].wv = gguf_bind_mat(entries, total_tensors, n_wv.data, cfg.kv_dim, cfg.dim);
-            mw.layers[l].wo = gguf_bind_mat(entries, total_tensors, n_wo.data, cfg.dim, cfg.q_dim);
+            mw.layers[l].wq = gguf_bind_mat(exact, entries, total_tensors, n_wq.data, q_rows, cfg.dim);
+            mw.layers[l].wk = gguf_bind_mat(exact, entries, total_tensors, n_wk.data, cfg.kv_dim, cfg.dim);
+            mw.layers[l].wv = gguf_bind_mat(exact, entries, total_tensors, n_wv.data, cfg.kv_dim, cfg.dim);
+            mw.layers[l].wo = gguf_bind_mat(exact, entries, total_tensors, n_wo.data, cfg.dim, cfg.q_dim);
 
             if cfg.has_qk_norm {
                 var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
@@ -742,10 +750,10 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
             var n_mue: ByteBuf = gguf_layer_name(l, "ffn_up_exps.weight");
             var n_mde: ByteBuf = gguf_layer_name(l, "ffn_down_exps.weight");
 
-            mw.layers[l].moe_router    = gguf_bind_mat(entries, total_tensors, n_mr.data,  cfg.n_experts, cfg.dim);
-            mw.layers[l].moe_gate_exps = gguf_bind_mat(entries, total_tensors, n_mge.data, cfg.expert_ffn_dim, cfg.dim);
-            mw.layers[l].moe_up_exps   = gguf_bind_mat(entries, total_tensors, n_mue.data, cfg.expert_ffn_dim, cfg.dim);
-            mw.layers[l].moe_down_exps = gguf_bind_mat(entries, total_tensors, n_mde.data, cfg.dim, cfg.expert_ffn_dim);
+            mw.layers[l].moe_router    = gguf_bind_mat(exact, entries, total_tensors, n_mr.data,  cfg.n_experts, cfg.dim);
+            mw.layers[l].moe_gate_exps = gguf_bind_mat(exact, entries, total_tensors, n_mge.data, cfg.expert_ffn_dim, cfg.dim);
+            mw.layers[l].moe_up_exps   = gguf_bind_mat(exact, entries, total_tensors, n_mue.data, cfg.expert_ffn_dim, cfg.dim);
+            mw.layers[l].moe_down_exps = gguf_bind_mat(exact, entries, total_tensors, n_mde.data, cfg.dim, cfg.expert_ffn_dim);
             mw.layers[l].moe_gate_stride = mat_storage_bytes(mw.layers[l].moe_gate_exps.kind, cfg.expert_ffn_dim, cfg.dim);
             mw.layers[l].moe_up_stride   = mat_storage_bytes(mw.layers[l].moe_up_exps.kind,   cfg.expert_ffn_dim, cfg.dim);
             mw.layers[l].moe_down_stride = mat_storage_bytes(mw.layers[l].moe_down_exps.kind, cfg.dim, cfg.expert_ffn_dim);
@@ -760,17 +768,17 @@ fn gguf_load_model(path: *const u8, vocab_out: *GgufVocabSlice) -> ModelWeights 
                 var n_shd: ByteBuf  = gguf_layer_name(l, "ffn_down_shexp.weight");
                 let sh_dim: u64 = select(cfg.shared_ffn_dim > 0, cfg.shared_ffn_dim, cfg.expert_ffn_dim);
                 mw.layers[l].moe_sh_gate_inp = gguf_bind_norm(entries, total_tensors, n_shgi.data, cfg.dim);
-                mw.layers[l].moe_sh_gate     = gguf_bind_mat(entries, total_tensors, n_shg.data, sh_dim, cfg.dim);
-                mw.layers[l].moe_sh_up       = gguf_bind_mat(entries, total_tensors, n_shu.data, sh_dim, cfg.dim);
-                mw.layers[l].moe_sh_down     = gguf_bind_mat(entries, total_tensors, n_shd.data, cfg.dim, sh_dim);
+                mw.layers[l].moe_sh_gate     = gguf_bind_mat(exact, entries, total_tensors, n_shg.data, sh_dim, cfg.dim);
+                mw.layers[l].moe_sh_up       = gguf_bind_mat(exact, entries, total_tensors, n_shu.data, sh_dim, cfg.dim);
+                mw.layers[l].moe_sh_down     = gguf_bind_mat(exact, entries, total_tensors, n_shd.data, cfg.dim, sh_dim);
                 bytebuf_destroy(&n_shgi); bytebuf_destroy(&n_shu); bytebuf_destroy(&n_shd);
             }
             bytebuf_destroy(&n_mr); bytebuf_destroy(&n_mue); bytebuf_destroy(&n_mde); bytebuf_destroy(&n_shg);
         } else {
             mw.layers[l].is_moe = false;
-            mw.layers[l].w_gate = gguf_bind_mat(entries, total_tensors, n_wg.data, cfg.ffn_dim, cfg.dim);
-            mw.layers[l].w_up   = gguf_bind_mat(entries, total_tensors, n_wu.data, cfg.ffn_dim, cfg.dim);
-            mw.layers[l].w_down = gguf_bind_mat(entries, total_tensors, n_wd.data, cfg.dim, cfg.ffn_dim);
+            mw.layers[l].w_gate = gguf_bind_mat(exact, entries, total_tensors, n_wg.data, cfg.ffn_dim, cfg.dim);
+            mw.layers[l].w_up   = gguf_bind_mat(exact, entries, total_tensors, n_wu.data, cfg.ffn_dim, cfg.dim);
+            mw.layers[l].w_down = gguf_bind_mat(exact, entries, total_tensors, n_wd.data, cfg.dim, cfg.ffn_dim);
         }
 
         bytebuf_destroy(&n_in); bytebuf_destroy(&n_po); bytebuf_destroy(&n_po2);
@@ -797,6 +805,8 @@ fn gguf_bind_mtp_from_entries(
     l: u64,
 ) -> bool {
     let cfg: *const ModelConfig = &mw.cfg;
+    // Rounding to BF16 can flip which experts a token picks, and the error then grows from token to token
+    let exact: bool = cfg.n_experts > 0;
     var n_eh: ByteBuf = gguf_layer_name(l, "nextn.eh_proj.weight");
     var has_mtp: bool = false;
     let eh_te: GgufTensorEntry = gguf_find_tensor(entries, total_tensors, n_eh.data, &has_mtp);
@@ -812,6 +822,7 @@ fn gguf_bind_mtp_from_entries(
         data: eh_te.data_ptr,
         rows: cfg.dim,
         cols: cfg.dim * 2,
+        exact: exact,
     };
 
     var n_en: ByteBuf = gguf_layer_name(l, "nextn.enorm.weight");
@@ -836,14 +847,14 @@ fn gguf_bind_mtp_from_entries(
         var n_hhd: ByteBuf = gguf_layer_name(l, "nextn.hc_head_down.weight");
         var n_hhu: ByteBuf = gguf_layer_name(l, "nextn.hc_head_up.weight");
         lw.hc_attn_norm        = gguf_bind_norm(entries, total_tensors, n_han.data, hc_dim);
-        lw.hc_attn_down_inject = gguf_bind_mat(entries, total_tensors,  n_had.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
-        lw.hc_attn_up          = gguf_bind_mat(entries, total_tensors,  n_hau.data, hc_dim, cfg.hc_low_rank);
+        lw.hc_attn_down_inject = gguf_bind_mat(exact, entries, total_tensors,  n_had.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
+        lw.hc_attn_up          = gguf_bind_mat(exact, entries, total_tensors,  n_hau.data, hc_dim, cfg.hc_low_rank);
         lw.hc_ffn_norm         = gguf_bind_norm(entries, total_tensors, n_hfn.data, hc_dim);
-        lw.hc_ffn_down_inject  = gguf_bind_mat(entries, total_tensors,  n_hfd.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
-        lw.hc_ffn_up           = gguf_bind_mat(entries, total_tensors,  n_hfu.data, hc_dim, cfg.hc_low_rank);
+        lw.hc_ffn_down_inject  = gguf_bind_mat(exact, entries, total_tensors,  n_hfd.data, cfg.hc_low_rank + cfg.hc_mult, hc_dim);
+        lw.hc_ffn_up           = gguf_bind_mat(exact, entries, total_tensors,  n_hfu.data, hc_dim, cfg.hc_low_rank);
         mw.mtp.hc_head_norm    = gguf_bind_norm(entries, total_tensors, n_hhn.data, hc_dim);
-        mw.mtp.hc_head_down    = gguf_bind_mat(entries, total_tensors,  n_hhd.data, cfg.hc_low_rank, hc_dim);
-        mw.mtp.hc_head_up      = gguf_bind_mat(entries, total_tensors,  n_hhu.data, hc_dim, cfg.hc_low_rank);
+        mw.mtp.hc_head_down    = gguf_bind_mat(exact, entries, total_tensors,  n_hhd.data, cfg.hc_low_rank, hc_dim);
+        mw.mtp.hc_head_up      = gguf_bind_mat(exact, entries, total_tensors,  n_hhu.data, hc_dim, cfg.hc_low_rank);
         bytebuf_destroy(&n_han); bytebuf_destroy(&n_had); bytebuf_destroy(&n_hau);
         bytebuf_destroy(&n_hfn); bytebuf_destroy(&n_hfd); bytebuf_destroy(&n_hfu);
         bytebuf_destroy(&n_hhn); bytebuf_destroy(&n_hhd); bytebuf_destroy(&n_hhu);
@@ -870,10 +881,10 @@ fn gguf_bind_mtp_from_entries(
     var n_wv: ByteBuf = gguf_layer_name(l, "attn_v.weight");
     var n_wo: ByteBuf = gguf_layer_name(l, "attn_output.weight");
     let q_rows: u64 = select(cfg.has_gated_attn, cfg.q_dim * 2, cfg.q_dim);
-    lw.wq = gguf_bind_mat(entries, total_tensors, n_wq.data, q_rows, cfg.dim);
-    lw.wk = gguf_bind_mat(entries, total_tensors, n_wk.data, cfg.kv_dim, cfg.dim);
-    lw.wv = gguf_bind_mat(entries, total_tensors, n_wv.data, cfg.kv_dim, cfg.dim);
-    lw.wo = gguf_bind_mat(entries, total_tensors, n_wo.data, cfg.dim, cfg.q_dim);
+    lw.wq = gguf_bind_mat(exact, entries, total_tensors, n_wq.data, q_rows, cfg.dim);
+    lw.wk = gguf_bind_mat(exact, entries, total_tensors, n_wk.data, cfg.kv_dim, cfg.dim);
+    lw.wv = gguf_bind_mat(exact, entries, total_tensors, n_wv.data, cfg.kv_dim, cfg.dim);
+    lw.wo = gguf_bind_mat(exact, entries, total_tensors, n_wo.data, cfg.dim, cfg.q_dim);
     if cfg.has_qk_norm {
         var n_qn: ByteBuf = gguf_layer_name(l, "attn_q_norm.weight");
         var n_kn: ByteBuf = gguf_layer_name(l, "attn_k_norm.weight");
@@ -892,10 +903,10 @@ fn gguf_bind_mtp_from_entries(
         var n_mr: ByteBuf  = gguf_layer_name(l, "ffn_gate_inp.weight");
         var n_mue: ByteBuf = gguf_layer_name(l, "ffn_up_exps.weight");
         var n_mde: ByteBuf = gguf_layer_name(l, "ffn_down_exps.weight");
-        lw.moe_router    = gguf_bind_mat(entries, total_tensors, n_mr.data,  cfg.n_experts, cfg.dim);
-        lw.moe_gate_exps = gguf_bind_mat(entries, total_tensors, n_mge.data, cfg.expert_ffn_dim, cfg.dim);
-        lw.moe_up_exps   = gguf_bind_mat(entries, total_tensors, n_mue.data, cfg.expert_ffn_dim, cfg.dim);
-        lw.moe_down_exps = gguf_bind_mat(entries, total_tensors, n_mde.data, cfg.dim, cfg.expert_ffn_dim);
+        lw.moe_router    = gguf_bind_mat(exact, entries, total_tensors, n_mr.data,  cfg.n_experts, cfg.dim);
+        lw.moe_gate_exps = gguf_bind_mat(exact, entries, total_tensors, n_mge.data, cfg.expert_ffn_dim, cfg.dim);
+        lw.moe_up_exps   = gguf_bind_mat(exact, entries, total_tensors, n_mue.data, cfg.expert_ffn_dim, cfg.dim);
+        lw.moe_down_exps = gguf_bind_mat(exact, entries, total_tensors, n_mde.data, cfg.dim, cfg.expert_ffn_dim);
         lw.moe_gate_stride = mat_storage_bytes(lw.moe_gate_exps.kind, cfg.expert_ffn_dim, cfg.dim);
         lw.moe_up_stride   = mat_storage_bytes(lw.moe_up_exps.kind,   cfg.expert_ffn_dim, cfg.dim);
         lw.moe_down_stride = mat_storage_bytes(lw.moe_down_exps.kind, cfg.dim, cfg.expert_ffn_dim);
@@ -909,9 +920,9 @@ fn gguf_bind_mtp_from_entries(
             var n_shd: ByteBuf  = gguf_layer_name(l, "ffn_down_shexp.weight");
             let sh_dim: u64 = select(cfg.shared_ffn_dim > 0, cfg.shared_ffn_dim, cfg.expert_ffn_dim);
             lw.moe_sh_gate_inp = gguf_bind_norm(entries, total_tensors, n_shgi.data, cfg.dim);
-            lw.moe_sh_gate     = gguf_bind_mat(entries, total_tensors, n_shg.data, sh_dim, cfg.dim);
-            lw.moe_sh_up       = gguf_bind_mat(entries, total_tensors, n_shu.data, sh_dim, cfg.dim);
-            lw.moe_sh_down     = gguf_bind_mat(entries, total_tensors, n_shd.data, cfg.dim, sh_dim);
+            lw.moe_sh_gate     = gguf_bind_mat(exact, entries, total_tensors, n_shg.data, sh_dim, cfg.dim);
+            lw.moe_sh_up       = gguf_bind_mat(exact, entries, total_tensors, n_shu.data, sh_dim, cfg.dim);
+            lw.moe_sh_down     = gguf_bind_mat(exact, entries, total_tensors, n_shd.data, cfg.dim, sh_dim);
             bytebuf_destroy(&n_shgi); bytebuf_destroy(&n_shu); bytebuf_destroy(&n_shd);
         }
         bytebuf_destroy(&n_mr); bytebuf_destroy(&n_mue); bytebuf_destroy(&n_mde); bytebuf_destroy(&n_shg);
@@ -920,9 +931,9 @@ fn gguf_bind_mtp_from_entries(
         var n_wg: ByteBuf = gguf_layer_name(l, "ffn_gate.weight");
         var n_wu: ByteBuf = gguf_layer_name(l, "ffn_up.weight");
         var n_wd: ByteBuf = gguf_layer_name(l, "ffn_down.weight");
-        lw.w_gate = gguf_bind_mat(entries, total_tensors, n_wg.data, cfg.ffn_dim, cfg.dim);
-        lw.w_up   = gguf_bind_mat(entries, total_tensors, n_wu.data, cfg.ffn_dim, cfg.dim);
-        lw.w_down = gguf_bind_mat(entries, total_tensors, n_wd.data, cfg.dim, cfg.ffn_dim);
+        lw.w_gate = gguf_bind_mat(exact, entries, total_tensors, n_wg.data, cfg.ffn_dim, cfg.dim);
+        lw.w_up   = gguf_bind_mat(exact, entries, total_tensors, n_wu.data, cfg.ffn_dim, cfg.dim);
+        lw.w_down = gguf_bind_mat(exact, entries, total_tensors, n_wd.data, cfg.dim, cfg.ffn_dim);
         bytebuf_destroy(&n_wg); bytebuf_destroy(&n_wu); bytebuf_destroy(&n_wd);
     }
     bytebuf_destroy(&n_mge);

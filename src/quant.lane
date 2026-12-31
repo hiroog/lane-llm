@@ -28,8 +28,29 @@ const IQ4NL_LUT: [f32; 16] = [
 
 @inline(always)
 fn iq4nl_lookup16(idx: i32x16) -> f32x16 {
-    let all_m: mask16 = (idx == idx);
-    return gather(f32x16, &IQ4NL_LUT[0], idx, all_m, splat(f32x16, 0.0));
+    if !has_bf16_dot() { // AVX2: gather is faster than 15 blends on two halves
+        let all_m: mask16 = (idx == idx);
+        return gather(f32x16, &IQ4NL_LUT[0], idx, all_m, splat(f32x16, 0.0));
+    }
+    // AVX-512: binary tree of masked moves, one level per index bit
+    let z: i32x16 = splat(i32x16, 0);
+    let m0: mask16 = ((idx & splat(i32x16, 1)) != z);
+    let m1: mask16 = ((idx & splat(i32x16, 2)) != z);
+    let m2: mask16 = ((idx & splat(i32x16, 4)) != z);
+    let m3: mask16 = ((idx & splat(i32x16, 8)) != z);
+    let a0: f32x16 = select(m0, splat(f32x16, -104.0), splat(f32x16, -127.0));
+    let a1: f32x16 = select(m0, splat(f32x16, -65.0), splat(f32x16, -83.0));
+    let a2: f32x16 = select(m0, splat(f32x16, -35.0), splat(f32x16, -49.0));
+    let a3: f32x16 = select(m0, splat(f32x16, -10.0), splat(f32x16, -22.0));
+    let a4: f32x16 = select(m0, splat(f32x16, 13.0), splat(f32x16, 1.0));
+    let a5: f32x16 = select(m0, splat(f32x16, 38.0), splat(f32x16, 25.0));
+    let a6: f32x16 = select(m0, splat(f32x16, 69.0), splat(f32x16, 53.0));
+    let a7: f32x16 = select(m0, splat(f32x16, 113.0), splat(f32x16, 89.0));
+    let b0: f32x16 = select(m1, a1, a0);
+    let b1: f32x16 = select(m1, a3, a2);
+    let b2: f32x16 = select(m1, a5, a4);
+    let b3: f32x16 = select(m1, a7, a6);
+    return select(m3, select(m2, b3, b2), select(m2, b1, b0));
 }
 
 @inline(always)
@@ -524,16 +545,16 @@ fn model_quantize_weights(mw: *ModelWeights, dst_kind: WeightKind, pool: *Thread
     var off: u64 = 0;
     var l: u64 = 0;
     while l < c.n_layers {
-        mw.layers[l].wq     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.q_dim, cols: c.dim }; off += sz_q;
-        mw.layers[l].wk     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.kv_dim, cols: c.dim }; off += sz_kv;
-        mw.layers[l].wv     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.kv_dim, cols: c.dim }; off += sz_kv;
-        mw.layers[l].wo     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.dim, cols: c.q_dim }; off += sz_o;
-        mw.layers[l].w_gate = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.ffn_dim, cols: c.dim }; off += sz_gu;
-        mw.layers[l].w_up   = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.ffn_dim, cols: c.dim }; off += sz_gu;
-        mw.layers[l].w_down = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.dim, cols: c.ffn_dim }; off += sz_down;
+        mw.layers[l].wq     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.q_dim, cols: c.dim, exact: false }; off += sz_q;
+        mw.layers[l].wk     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.kv_dim, cols: c.dim, exact: false }; off += sz_kv;
+        mw.layers[l].wv     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.kv_dim, cols: c.dim, exact: false }; off += sz_kv;
+        mw.layers[l].wo     = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.dim, cols: c.q_dim, exact: false }; off += sz_o;
+        mw.layers[l].w_gate = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.ffn_dim, cols: c.dim, exact: false }; off += sz_gu;
+        mw.layers[l].w_up   = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.ffn_dim, cols: c.dim, exact: false }; off += sz_gu;
+        mw.layers[l].w_down = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.dim, cols: c.ffn_dim, exact: false }; off += sz_down;
         l += 1;
     }
-    mw.lm_head = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.vocab_size, cols: c.dim };
+    mw.lm_head = WeightMat { kind: dst_kind, data: ptr_add(mw.quant_slab, off), rows: c.vocab_size, cols: c.dim, exact: false };
 
     var qctx: QuantJobCtx = QuantJobCtx {
         mw: mw, src_layers: src_layers, src_lm: src_lm, dst_kind: dst_kind, next_item: 0,
@@ -573,6 +594,7 @@ fn mtp_prepare_q4_lm_head(mw: *ModelWeights, pool: *ThreadPool) -> void {
         data: mw.mtp.q4_lm_slab,
         rows: mw.lm_head.rows,
         cols: mw.lm_head.cols,
+        exact: false,
     };
     var qctx: MtpLmQuantCtx = MtpLmQuantCtx { src: mw.lm_head, dst: mw.mtp.q4_lm_slab, next_chunk: 0 };
     thread_pool_run(pool, mtp_lm_quant_worker, cast(&qctx, *alias u8));

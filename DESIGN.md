@@ -24,6 +24,7 @@ lane-llm/
    - Adding Qwen3-1.7B, Qwen3-4B, Qwen3-8B, or Llama-3 requires **zero recompilation**!
 2. **True Batch Prefill GEMM (Multi-Token Parallelism)**:
    - During prompt prefill (`seq_len = B` tokens), instead of running `B` sequential GEMVs (memory-bound at ~50–150 tok/s), `lane-llm` packs `[B, in_dim]` activations and computes **`[B, out_dim] = [B, in_dim] × W^T`** in tiled `dot_bf16` (`vdpbf16ps`) / Q4/Q8 batches across all threads!
+   - `mat_batch_gemm` (9+ tokens) and `mat_batch_small` (2–8 tokens) run in BF16 for dense models and in F32 when `WeightMat.exact` is set, which the GGUF loader does for MoE models.
    - Without a BF16 dot instruction (AVX2 builds, detected by `has_bf16_dot()` in `quant.lane`), `mat_batch_quant_f32` does the same in F32 and the BF16 activation copies are skipped.
    - Weight reads are amortized `B`-fold across prompt tokens -> **5x–15x faster Prefill (500–1,500+ tok/s on 0.6B!)**!
    - Matrix phases are claimed slice by slice (`claim_slice` on the `SpinBarrier`, reset at every barrier) instead of being split evenly between threads.

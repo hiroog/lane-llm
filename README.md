@@ -11,14 +11,16 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 | Model | Architecture | Quant | Active Size | Init (`mmap`) | **128-tok Batch Prefill** | **128-tok Decode** | Eff. DDR5 BW |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Qwen3-0.6B** | Dense GQA | `Q4_1` (12T) | 372 MB | 114 ms | **410.4 tok/s** | **108.9 tok/s** | 40.6 GB/s |
-| **Qwen3-4B** | Dense GQA | `Q4_K_M` (12T) | 2,487 MB | 18 ms | **112.8 tok/s** | **19.3 tok/s** | 48.0 GB/s |
-| **Qwen3-8B** | Dense GQA | `Q4_K_M` (12T) | 4,734 MB | 22 ms | **49.3 tok/s** | **10.5 tok/s** | 49.0 GB/s |
-| **Qwen3.5-0.8B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 510 MB | 11 ms | **744.0 tok/s** | **88.5 tok/s** | 46.0 GB/s |
-| **Qwen3.5-2B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 1,210 MB | 14 ms | **252.6 tok/s** | **38.1 tok/s** | 48.3 GB/s |
-| **Qwen3.5-4B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 2,608 MB | 18 ms | **109.0 tok/s** | **17.4 tok/s** | 47.5 GB/s |
-| **Qwen3.5-9B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 5,280 MB | 24 ms | **49.4 tok/s** | **9.5 tok/s** | 48.2 GB/s |
-| **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **82.2 tok/s** | **15.4 tok/s** | 40.6 GB/s |
-| **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **46.3 ms** | **71.9 tok/s** | **13.4 tok/s** | **42.1 GB/s** |
+| **Qwen3-4B** | Dense GQA | `Q4_K_M` (12T) | 2,487 MB | 18 ms | **246.1 tok/s** | **19.2 tok/s** | 47.8 GB/s |
+| **Qwen3-8B** | Dense GQA | `Q4_K_M` (12T) | 4,734 MB | 22 ms | **139.3 tok/s** | **10.5 tok/s** | 49.0 GB/s |
+| **Qwen3.5-0.8B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 510 MB | 11 ms | **1,121 tok/s** | **89.0 tok/s** | 46.3 GB/s |
+| **Qwen3.5-2B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 1,210 MB | 14 ms | **559.2 tok/s** | **38.1 tok/s** | 48.3 GB/s |
+| **Qwen3.5-4B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 2,608 MB | 18 ms | **234.0 tok/s** | **17.4 tok/s** | 47.4 GB/s |
+| **Qwen3.5-9B** | Hybrid SSM+Attn | `Q4_K_M` (12T) | 5,280 MB | 24 ms | **133.9 tok/s** | **9.5 tok/s** | 48.3 GB/s |
+| **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **107.0 tok/s** | **16.6 tok/s** | 43.6 GB/s |
+| **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **46.3 ms** | **90.5 tok/s** | **13.9 tok/s** | 43.7 GB/s |
+
+MoE models (the two 35B-A3B rows) run batches in exact F32; dense models round batch inputs and weights to BF16, which changes logits by about 0.2–0.7%.
 
 ### AVX2 CPUs (no `vdpbf16ps`)
 
@@ -55,7 +57,8 @@ The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--thre
 1. **Zero-Copy Multi-Shard GGUF v2/v3 & Safetensors Loader**:
    - Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` directly off `mmap` with automatic multi-shard discovery (`-00001-of-0000N.gguf` → ~46 ms startup).
 2. **Zen 5 AVX-512 / BF16 Turbo Kernels**:
-   - **Turbo Prefill & Verify (`vdpbf16ps`)**: On-the-fly super-block dequantization into L1-resident BF16 paired with 16/8/5/4/3/2-token `dot_bf16` super-kernels + exact F32 AVX-512 `mat_batch_f16_rows` for F16 Hyper-Connections.
+   - **Batch Prefill (`mat_batch_gemm`)**: Tokens sit side by side in the registers (6 rows × 64 tokens), and each weight super-block is dequantized once for up to 64 tokens. 2–8 token batches (MTP / DFlash verify, MoE experts) use the 4-row × 4-token `mat_batch_small`; F16 Hyper-Connections use the exact F32 `mat_batch_f16_rows`.
+   - **Exact F32 for MoE**: Dense models use BF16 (`vdpbf16ps`), about 1.6× faster than F32. In MoE models small rounding errors grew from token to token (about 20–30% logit error after 64 tokens on Qwen4-35B), so their matrices are marked `exact` and stay in F32: batch results match token-by-token results to about 1e-5, and greedy `--mtp` / `--dflash` text matched plain decoding in our tests.
    - **Sequential Decode Kernels (`matvec_seq`)**: `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` weights are read as one stream per thread with a 2 KB prefetch, reaching about 48 of the ~50 GB/s a Ryzen 7 9700X can read.
    - **Work Claiming**: Matrix phases are cut into 4 slices per thread that threads claim as they become free, so a slow core no longer holds up every barrier.
    - **Fine-Grained Row-Parallel MoE Verify (`bt <= 8`)**: Splits every active expert across all threads (32-row chunks for Gate/Up + disjoint columns for Down), eliminating load imbalance on small speculative verify batches!

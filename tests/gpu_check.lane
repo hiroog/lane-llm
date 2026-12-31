@@ -1,6 +1,8 @@
 // tests/gpu_check.lane — Compares GPU logits with the CPU engine on the same tokens.
 //   bin\lanec.exe build tests\gpu_check.lane --std-dir ..\lane\std --march x86-64-v3 -o bin\gpu_check.exe
-//   bin\gpu_check.exe model.gguf [batch tokens, default 700] [max difference, default 0.02]
+//   bin\gpu_check.exe model.gguf [batch tokens, default 700] [max difference, default 0.02] [MoE layers with experts on the GPU]
+// MoE models: use about 300 batch tokens. When two experts have almost the same router score (within 0.00001), rounding decides
+// which one is used, and that moves the logits by 0.01 to 1. On Qwen3.6 it happens about once in 20,000 choices (40 per token).
 // Build for x86-64-v3 even on Zen 4/5: CPUs with BF16 round batch inputs, which alone shifts logits by 0.2-0.7%.
 import "../src/transformer.lane";
 import "../src/gguf.lane";
@@ -38,6 +40,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
     if argc > 2 { n_batch = cast(atoi(argv[2]), u64); }
     var limit: f32 = 0.02;
     if argc > 3 { limit = cast(atof(argv[3]), f32); }
+    var experts: u64 = 0xFFFFFFFF;
+    if argc > 4 { experts = cast(atoi(argv[4]), u64); }
 
     var vocab: GgufVocabSlice;
     mem_zero(cast(&vocab, *u8), sizeof(GgufVocabSlice));
@@ -48,8 +52,8 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var pool: ThreadPool = thread_pool_create(nt);
     var cpu: RunState = run_state_create(c, nt, false, false);
     var gpu: RunState = run_state_create(c, nt, false, true);
-    gpu.gpu = gpu_model_create(&mw, gpu.cos_tab, gpu.sin_tab);
-    printf("%s\n", &gpu.gpu.g.name[0]);
+    gpu.gpu = gpu_model_create(&mw, gpu.cos_tab, gpu.sin_tab, experts);
+    printf("%s, %.0f MB, experts of %llu layers\n", &gpu.gpu.g.name[0], cast(gpu.gpu.bytes, f64) * 1e-6, gpu.gpu.expert_layers);
 
     let ids: *u32 = cast(alloc_aligned64(n_batch * 4), *u32);
     var i: u64 = 0;

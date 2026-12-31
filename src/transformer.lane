@@ -924,6 +924,490 @@ struct ForwardBatchCtx {
     df_tap_dst: *f32,       // [bt, df_n_taps * dim]
 }
 
+// MoE feed-forward for bt <= PREFILL_TILE tokens: normalizes s.x and adds the experts' output to it (hyper-connections: s.hc_res).
+// Every thread of the pool calls it.
+@hot
+@fastmath
+fn moe_block(
+    c: *const ModelConfig, lw: *const LayerWeights, s: *RunState, bar: *alias SpinBarrier,
+    wid: u64, nt: u64, epoch: *u64, bt: u64,
+) -> void {
+    var my_ep: u64 = *epoch;
+    let dim_g: u64 = c.dim >> 5;
+    let dim_r0: u64 = (((c.dim >> 2) * wid) / nt) << 2;
+    let dim_r1: u64 = (((c.dim >> 2) * (wid + 1)) / nt) << 2;
+    var b: u64 = wid;
+    let gu_bf16: bool = (bt >= 2 || lw.moe_gate_exps.kind == WeightKind.BF16 || lw.moe_up_exps.kind == WeightKind.BF16 || lw.moe_router.kind == WeightKind.BF16 || (lw.has_shared_exp && (lw.moe_sh_gate.kind == WeightKind.BF16 || lw.moe_sh_up.kind == WeightKind.BF16)));
+    let gu_sum: bool = (kind_needs_x_sum(lw.moe_gate_exps.kind) || kind_needs_x_sum(lw.moe_up_exps.kind) || kind_needs_x_sum(lw.moe_router.kind) || (lw.has_shared_exp && (kind_needs_x_sum(lw.moe_sh_gate.kind) || kind_needs_x_sum(lw.moe_sh_up.kind))));
+    if lw.has_hc {
+        hc_mix_parallel(c, s, bar, wid, nt, &my_ep, s.hc_res, bt, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, &lw.hc_ffn_up, true, gu_bf16, gu_sum);
+    } else {
+        b = wid;
+        while b < bt {
+            rmsnorm_prepare(
+                ptr_add(s.x, b * c.dim), &lw.post_norm,
+                ptr_add(s.xb, b * c.dim), ptr_add(s.xb_bf16, b * c.dim), ptr_add(s.x_sum, b * dim_g),
+                c.dim, c.rms_eps, gu_bf16, gu_sum,
+            );
+            b += nt;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+    }
+
+    // Router logits [bt, n_experts]
+    let rr0: u64 = (c.n_experts * wid) / nt;
+    let rr1: u64 = (c.n_experts * (wid + 1)) / nt;
+    if rr0 < rr1 {
+        mat_batch_dispatch(&lw.moe_router, s.xb, s.xb_bf16, s.x_sum, s.moe_logits, bt, c.n_experts, rr0, rr1);
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // Per-token Softmax + Top-K (norm_topk_prob=true) + shared expert sigmoid gate
+    let k_top: u64 = c.n_experts_used;
+    b = wid;
+    while b < bt {
+        let lg: *f32 = ptr_add(s.moe_logits, b * c.n_experts);
+        var mx: f32 = lg[0];
+        var ei: u64 = 1;
+        while ei < c.n_experts { if lg[ei] > mx { mx = lg[ei]; } ei += 1; }
+        var sum_e: f32 = 0.0;
+        ei = 0;
+        while ei < c.n_experts {
+            let ev: f32 = expf(lg[ei] - mx);
+            lg[ei] = ev;
+            sum_e += ev;
+            ei += 1;
+        }
+        let inv_se: f32 = 1.0 / sum_e;
+        ei = 0;
+        while ei < c.n_experts { lg[ei] = lg[ei] * inv_se; ei += 1; }
+
+        // Select Top-K experts
+        let ids_b: *u32 = ptr_add(s.moe_top_ids, b * k_top);
+        let w_b: *f32   = ptr_add(s.moe_top_w,   b * k_top);
+        var w_sum: f32 = 0.0;
+        var ki: u64 = 0;
+        while ki < k_top {
+            var best_v: f32 = -1.0;
+            var best_i: u64 = 0;
+            ei = 0;
+            while ei < c.n_experts {
+                if lg[ei] > best_v { best_v = lg[ei]; best_i = ei; }
+                ei += 1;
+            }
+            ids_b[ki] = cast(best_i, u32);
+            w_b[ki] = best_v;
+            w_sum += best_v;
+            lg[best_i] = -2.0;
+            ki += 1;
+        }
+        let inv_ws: f32 = select(w_sum > 1e-12, 1.0 / w_sum, 1.0);
+        ki = 0;
+        while ki < k_top { w_b[ki] = w_b[ki] * inv_ws; ki += 1; }
+
+        if lw.has_shared_exp {
+            let xb_b: *const f32 = ptr_add(s.xb, b * c.dim);
+            var acc_g: f32x16 = splat(f32x16, 0.0);
+            var di: u64 = 0;
+            while di < c.dim {
+                acc_g = fma(load_aligned(f32x16, ptr_add(xb_b, di)), load_16_f32(lw.moe_sh_gate_inp.kind, lw.moe_sh_gate_inp.data, di), acc_g);
+                di += 16;
+            }
+            s.moe_sh_gate[b] = safe_sigmoid(hsum(acc_g));
+        }
+        b += nt;
+    }
+    spin_barrier_wait(bar, nt, &my_ep);
+
+    // Fast path: bt == 1 (Decode) uses cache-resident single-token path;
+    //            bt > 1  (Prefill) uses Batched Shared Expert + Grouped Batch Routed Experts!
+    let max_ef: u64 = max(c.expert_ffn_dim, c.shared_ffn_dim);
+    let max_ef_g: u64 = max_ef >> 5;
+    let exp_g: u64 = c.expert_ffn_dim >> 5;
+    let sh_dim: u64 = select(c.shared_ffn_dim > 0, c.shared_ffn_dim, c.expert_ffn_dim);
+    let sh_g: u64 = sh_dim >> 5;
+    let n_slots: u64 = select(lw.has_shared_exp, k_top + 1, k_top);
+    let exp_dn_bf16: bool = (bt >= 2 || lw.moe_down_exps.kind == WeightKind.BF16);
+    let exp_dn_sum: bool  = kind_needs_x_sum(lw.moe_down_exps.kind);
+    let sh_dn_bf16: bool  = (lw.has_shared_exp && (bt >= 2 || lw.moe_sh_down.kind == WeightKind.BF16));
+    let sh_dn_sum: bool   = (lw.has_shared_exp && kind_needs_x_sum(lw.moe_sh_down.kind));
+
+    if bt == 1 {
+        let tot_tasks: u64 = k_top * exp_g + select(lw.has_shared_exp, sh_g, 0);
+        let t0: u64 = (tot_tasks * wid) / nt;
+        let t1: u64 = (tot_tasks * (wid + 1)) / nt;
+        let xb_t: *const f32   = s.xb;
+        let xbf_t: *const bf16 = s.xb_bf16;
+        let xsm_t: *const f32  = s.x_sum;
+        let ids_t: *const u32  = s.moe_top_ids;
+        let w_t: *const f32    = s.moe_top_w;
+
+        // Phase A: Gate + Up + SwiGLU + x_sum across all (K routed + 1 shared) experts!
+        var slot_off: u64 = 0;
+        var sl: u64 = 0;
+        while sl < n_slots {
+            let is_sh: bool = (sl == k_top);
+            let sl_g: u64 = select(is_sh, sh_g, exp_g);
+            let lo_g: u64 = max(t0, slot_off);
+            let hi_g: u64 = min(t1, slot_off + sl_g);
+            if lo_g < hi_g {
+                let g0: u64 = lo_g - slot_off;
+                let g1: u64 = hi_g - slot_off;
+                let r0: u64 = g0 << 5;
+                let r1: u64 = g1 << 5;
+                let hb_p: *f32 = ptr_add(s.moe_hb, sl * max_ef);
+                let up_p: *f32 = ptr_add(s.moe_up, sl * max_ef);
+                if is_sh {
+                    matvec_dispatch(&lw.moe_sh_gate, xb_t, xbf_t, xsm_t, hb_p, r0, r1);
+                    matvec_dispatch(&lw.moe_sh_up,   xb_t, xbf_t, xsm_t, up_p, r0, r1);
+                } else {
+                    let eid: u64 = cast(ids_t[sl], u64);
+                    var wg_e: WeightMat = lw.moe_gate_exps;
+                    wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
+                    var wu_e: WeightMat = lw.moe_up_exps;
+                    wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
+                    matvec_dispatch(&wg_e, xb_t, xbf_t, xsm_t, hb_p, r0, r1);
+                    matvec_dispatch(&wu_e, xb_t, xbf_t, xsm_t, up_p, r0, r1);
+                }
+                var rr: u64 = r0;
+                while rr < r1 { hb_p[rr] = safe_silu(hb_p[rr]) * up_p[rr]; rr += 1; }
+                let need_b: bool = select(is_sh, sh_dn_bf16, exp_dn_bf16);
+                let need_s: bool = select(is_sh, sh_dn_sum, exp_dn_sum);
+                if need_b { f32_to_bf16_vec(ptr_add(hb_p, r0), ptr_add(s.moe_hb_bf16, sl * max_ef + r0), r1 - r0); }
+                if need_s { prepare_x_sums(ptr_add(hb_p, r0), ptr_add(s.moe_hb_sum, sl * max_ef_g + g0), r1 - r0); }
+            }
+            slot_off += sl_g;
+            sl += 1;
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // Phase B: Down-projections + Weighted Sum + Residual Add (disjoint dim_r0..dim_r1 per thread!)
+        if dim_r0 < dim_r1 {
+            let acc_p: *f32 = s.xb2;
+            var r: u64 = dim_r0;
+            while r < dim_r1 { acc_p[r] = 0.0; r += 1; }
+
+            sl = 0;
+            while sl < n_slots {
+                let is_sh: bool = (sl == k_top);
+                let hb_p: *const f32   = ptr_add(s.moe_hb, sl * max_ef);
+                let hbf_p: *const bf16 = ptr_add(s.moe_hb_bf16, sl * max_ef);
+                let hsm_p: *const f32  = ptr_add(s.moe_hb_sum, sl * max_ef_g);
+                var wt: f32 = 0.0;
+                if is_sh {
+                    wt = s.moe_sh_gate[0];
+                    matvec_dispatch(&lw.moe_sh_down, hb_p, hbf_p, hsm_p, s.moe_tmp, dim_r0, dim_r1);
+                } else {
+                    wt = w_t[sl];
+                    let eid: u64 = cast(ids_t[sl], u64);
+                    var wd_e: WeightMat = lw.moe_down_exps;
+                    wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
+                    matvec_dispatch(&wd_e, hb_p, hbf_p, hsm_p, s.moe_tmp, dim_r0, dim_r1);
+                }
+                r = dim_r0;
+                while r < dim_r1 { acc_p[r] = fma(wt, s.moe_tmp[r], acc_p[r]); r += 1; }
+                sl += 1;
+            }
+
+            if lw.has_hc {
+                hc_combine_slice(s.hc_res, acc_p, s.hc_inj, 1, c.hc_mult, c.dim, dim_r0, dim_r1);
+            } else {
+                r = dim_r0;
+                while r < dim_r1 { s.x[r] = s.x[r] + acc_p[r]; r += 1; }
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+    } else {
+        // ==================== Grouped Batch MoE Prefill (bt up to 64!) ====================
+        // Step 1: Batched Shared Expert (reads Q8_0 shared weights ONCE for all bt tokens!)
+        if lw.has_shared_exp {
+            let sg0: u64 = (sh_g * wid) / nt;
+            let sg1: u64 = (sh_g * (wid + 1)) / nt;
+            let sr0: u64 = sg0 << 5;
+            let sr1: u64 = sg1 << 5;
+            if sr0 < sr1 {
+                mat_batch_dispatch(&lw.moe_sh_gate, s.xb, s.xb_bf16, s.x_sum, s.moe_sh_hb, bt, sh_dim, sr0, sr1);
+                mat_batch_dispatch(&lw.moe_sh_up,   s.xb, s.xb_bf16, s.x_sum, s.moe_sh_up, bt, sh_dim, sr0, sr1);
+                b = 0;
+                while b < bt {
+                    let gp: *f32 = ptr_add(s.moe_sh_hb, b * sh_dim);
+                    let up: *const f32 = ptr_add(s.moe_sh_up, b * sh_dim);
+                    var r: u64 = sr0;
+                    while r < sr1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
+                    if sh_dn_bf16 { f32_to_bf16_vec(ptr_add(gp, sr0), ptr_add(s.moe_sh_hb_bf16, b * sh_dim + sr0), sr1 - sr0); }
+                    if sh_dn_sum  { prepare_x_sums(ptr_add(gp, sr0), ptr_add(s.moe_sh_hb_sum, b * sh_g + sg0), sr1 - sr0); }
+                    b += 1;
+                }
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+
+            if dim_r0 < dim_r1 {
+                mat_batch_dispatch(&lw.moe_sh_down, s.moe_sh_hb, s.moe_sh_hb_bf16, s.moe_sh_hb_sum, s.xb2, bt, c.dim, dim_r0, dim_r1);
+                b = 0;
+                while b < bt {
+                    let src_o: *f32 = ptr_add(s.xb2, b * c.dim);
+                    let gw: f32 = s.moe_sh_gate[b];
+                    if lw.has_hc {
+                        var r: u64 = dim_r0;
+                        while r < dim_r1 { src_o[r] = src_o[r] * gw; r += 1; }
+                    } else {
+                        let dst_x: *f32 = ptr_add(s.x, b * c.dim);
+                        var r: u64 = dim_r0;
+                        while r < dim_r1 { dst_x[r] = fma(gw, src_o[r], dst_x[r]); r += 1; }
+                    }
+                    b += 1;
+                }
+            }
+        } else if lw.has_hc && dim_r0 < dim_r1 {
+            b = 0;
+            while b < bt {
+                let z_p: *f32 = ptr_add(s.xb2, b * c.dim);
+                var r: u64 = dim_r0;
+                while r < dim_r1 { z_p[r] = 0.0; r += 1; }
+                b += 1;
+            }
+        }
+
+        // Step 2: Thread 0 builds compact expert -> token-list grouping table (O(bt * K))
+        if wid == 0 {
+            var ei: u64 = 0;
+            while ei < c.n_experts { s.moe_exp_cnt[ei] = 0; ei += 1; }
+            var bi: u64 = 0;
+            while bi < bt {
+                let ids_b: *const u32 = ptr_add(s.moe_top_ids, bi * k_top);
+                var ki: u64 = 0;
+                while ki < k_top {
+                    let e: u64 = cast(ids_b[ki], u64);
+                    s.moe_exp_cnt[e] = s.moe_exp_cnt[e] + 1;
+                    ki += 1;
+                }
+                bi += 1;
+            }
+            var n_act: u64 = 0;
+            var cur_off: u32 = 0;
+            ei = 0;
+            while ei < c.n_experts {
+                let cnt: u32 = s.moe_exp_cnt[ei];
+                s.moe_exp_off[ei] = cur_off;
+                if cnt > 0 {
+                    s.moe_active_e[n_act] = cast(ei, u32);
+                    n_act += 1;
+                    cur_off += cnt;
+                }
+                s.moe_exp_cnt[ei] = 0; // reuse as write cursor
+                ei += 1;
+            }
+            s.moe_exp_off[c.n_experts] = cur_off;
+            s.moe_n_active[0] = n_act;
+            s.moe_work_idx[0] = 0;
+
+            bi = 0;
+            while bi < bt {
+                let ids_b: *const u32 = ptr_add(s.moe_top_ids, bi * k_top);
+                let w_b: *const f32   = ptr_add(s.moe_top_w,   bi * k_top);
+                var ki: u64 = 0;
+                while ki < k_top {
+                    let e: u64 = cast(ids_b[ki], u64);
+                    let dst_pos: u64 = cast(s.moe_exp_off[e] + s.moe_exp_cnt[e], u64);
+                    s.moe_exp_cnt[e] = s.moe_exp_cnt[e] + 1;
+                    s.moe_assign_b[dst_pos] = cast(bi, u32);
+                    s.moe_assign_w[dst_pos] = w_b[ki];
+                    ki += 1;
+                }
+                bi += 1;
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // Step 3: Fine-Grained Row-Parallel MoE for small verify batches (bt <= 8: 100% load balance across all threads!),
+        //         OR Lock-Free Expert-Parallel Work-Stealing for large prefill tiles (bt > 8)!
+        let n_act: u64 = s.moe_n_active[0];
+        let dim_g_a: u64 = max(c.dim >> 5, 4);
+        let max_ef_g_a: u64 = max(max_ef >> 5, 4);
+
+        if bt <= 8 {
+            let tot_slots: u64 = bt * k_top;
+            // 3a. Parallel gather of token activations into contiguous expert-grouped slots [0..tot_slots)
+            var sl_i: u64 = wid;
+            while sl_i < tot_slots {
+                let b_src: u64 = cast(s.moe_assign_b[sl_i], u64);
+                mem_copy(cast(ptr_add(s.moe_v_x, sl_i * c.dim), *u8), cast(ptr_add(s.xb, b_src * c.dim), *const u8), c.dim * 4);
+                if gu_bf16 { mem_copy(cast(ptr_add(s.moe_v_xbf, sl_i * c.dim), *u8), cast(ptr_add(s.xb_bf16, b_src * c.dim), *const u8), c.dim * 2); }
+                if gu_sum  { mem_copy(cast(ptr_add(s.moe_v_xsm, sl_i * dim_g_a), *u8), cast(ptr_add(s.x_sum, b_src * dim_g), *const u8), dim_g * 4); }
+                sl_i += nt;
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+
+            // 3b. Phase A: Fine-grained (expert, 32-row group) Gate + Up + SwiGLU across ALL 12 threads!
+            let tot_a: u64 = n_act * exp_g;
+            let a0: u64 = (tot_a * wid) / nt;
+            let a1: u64 = (tot_a * (wid + 1)) / nt;
+            var ai_i: u64 = 0;
+            while ai_i < n_act {
+                let base_g: u64 = ai_i * exp_g;
+                let lo_g: u64 = max(a0, base_g);
+                let hi_g: u64 = min(a1, base_g + exp_g);
+                if lo_g < hi_g {
+                    let g0: u64 = lo_g - base_g;
+                    let g1: u64 = hi_g - base_g;
+                    let r0: u64 = g0 << 5;
+                    let r1: u64 = g1 << 5;
+                    let eid: u64 = cast(s.moe_active_e[ai_i], u64);
+                    let off: u64 = cast(s.moe_exp_off[eid], u64);
+                    let m: u64   = cast(s.moe_exp_cnt[eid], u64);
+                    var wg_e: WeightMat = lw.moe_gate_exps;
+                    wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
+                    var wu_e: WeightMat = lw.moe_up_exps;
+                    wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
+                    let vx: *const f32   = ptr_add(s.moe_v_x,   off * c.dim);
+                    let vxbf: *const bf16 = ptr_add(s.moe_v_xbf, off * c.dim);
+                    let vxsm: *const f32 = ptr_add(s.moe_v_xsm, off * dim_g_a);
+                    let vhb: *f32        = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
+                    let vup: *f32        = ptr_add(s.moe_v_up,  off * c.expert_ffn_dim);
+                    mat_batch_dispatch(&wg_e, vx, vxbf, vxsm, vhb, m, c.expert_ffn_dim, r0, r1);
+                    mat_batch_dispatch(&wu_e, vx, vxbf, vxsm, vup, m, c.expert_ffn_dim, r0, r1);
+                    var j: u64 = 0;
+                    while j < m {
+                        let gp: *f32 = ptr_add(vhb, j * c.expert_ffn_dim);
+                        let up: *const f32 = ptr_add(vup, j * c.expert_ffn_dim);
+                        var r: u64 = r0;
+                        while r < r1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
+                        if exp_dn_bf16 { f32_to_bf16_vec(ptr_add(gp, r0), ptr_add(s.moe_v_hbf, (off + j) * c.expert_ffn_dim + r0), r1 - r0); }
+                        if exp_dn_sum  { prepare_x_sums(ptr_add(gp, r0), ptr_add(s.moe_v_hsm, (off + j) * exp_g + g0), r1 - r0); }
+                        j += 1;
+                    }
+                }
+                ai_i += 1;
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+
+            // 3c. Phase B: Disjoint-column Down-projection + Direct Weighted Accumulate (ZERO reduction!)
+            if dim_r0 < dim_r1 {
+                let vout_w: *f32 = ptr_add(s.moe_v_out, wid * 8 * c.dim);
+                ai_i = 0;
+                while ai_i < n_act {
+                    let eid: u64 = cast(s.moe_active_e[ai_i], u64);
+                    let off: u64 = cast(s.moe_exp_off[eid], u64);
+                    let m: u64   = cast(s.moe_exp_cnt[eid], u64);
+                    var wd_e: WeightMat = lw.moe_down_exps;
+                    wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
+                    let vhb: *const f32   = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
+                    let vhbf: *const bf16 = ptr_add(s.moe_v_hbf, off * c.expert_ffn_dim);
+                    let vhsm: *const f32  = ptr_add(s.moe_v_hsm, off * exp_g);
+                    mat_batch_dispatch(&wd_e, vhb, vhbf, vhsm, vout_w, m, c.dim, dim_r0, dim_r1);
+                    var j: u64 = 0;
+                    while j < m {
+                        let b_dst: u64 = cast(s.moe_assign_b[off + j], u64);
+                        let wt: f32 = s.moe_assign_w[off + j];
+                        let dst_acc: *f32 = select(lw.has_hc, ptr_add(s.xb2, b_dst * c.dim), ptr_add(s.x, b_dst * c.dim));
+                        let src_o: *const f32 = ptr_add(vout_w, j * c.dim);
+                        var r: u64 = dim_r0;
+                        while r < dim_r1 { dst_acc[r] = fma(wt, src_o[r], dst_acc[r]); r += 1; }
+                        j += 1;
+                    }
+                    ai_i += 1;
+                }
+                if lw.has_hc {
+                    hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
+                }
+            }
+            spin_barrier_wait(bar, nt, &my_ep);
+        } else {
+        let acc_w: *f32   = ptr_add(s.moe_t_acc, wid * PREFILL_TILE * c.dim);
+        let tx_w: *f32    = ptr_add(s.moe_t_x,   wid * PREFILL_TILE * c.dim);
+        let txbf_w: *bf16 = ptr_add(s.moe_t_xbf, wid * PREFILL_TILE * c.dim);
+        let txsm_w: *f32  = ptr_add(s.moe_t_xsm, wid * PREFILL_TILE * dim_g_a);
+        let thb_w: *f32   = ptr_add(s.moe_t_hb,  wid * PREFILL_TILE * max_ef);
+        let tup_w: *f32   = ptr_add(s.moe_t_up,  wid * PREFILL_TILE * max_ef);
+        let thbf_w: *bf16 = ptr_add(s.moe_t_hbf, wid * PREFILL_TILE * max_ef);
+        let thsm_w: *f32  = ptr_add(s.moe_t_hsm, wid * PREFILL_TILE * max_ef_g_a);
+        let tout_w: *f32  = ptr_add(s.moe_t_out, wid * PREFILL_TILE * c.dim);
+        mem_zero(cast(acc_w, *u8), bt * c.dim * 4);
+
+        loop {
+            let ai: u64 = atomic_add(cast(s.moe_work_idx, *alias u64), 1, relaxed);
+            if ai >= n_act { break; }
+            let eid: u64 = cast(s.moe_active_e[ai], u64);
+            let off: u64 = cast(s.moe_exp_off[eid], u64);
+            let m: u64   = cast(s.moe_exp_cnt[eid], u64);
+
+            // 1. Gather m token activations into thread-private contiguous scratch
+            var j: u64 = 0;
+            while j < m {
+                let b_src: u64 = cast(s.moe_assign_b[off + j], u64);
+                mem_copy(cast(ptr_add(tx_w, j * c.dim), *u8), cast(ptr_add(s.xb, b_src * c.dim), *const u8), c.dim * 4);
+                if gu_bf16 { mem_copy(cast(ptr_add(txbf_w, j * c.dim), *u8), cast(ptr_add(s.xb_bf16, b_src * c.dim), *const u8), c.dim * 2); }
+                if gu_sum  { mem_copy(cast(ptr_add(txsm_w, j * dim_g), *u8), cast(ptr_add(s.x_sum, b_src * dim_g), *const u8), dim_g * 4); }
+                j += 1;
+            }
+
+            // 2. Expert Gate + Up + SwiGLU across all m tokens (`vdpbf16ps` when m >= 2!)
+            var wg_e: WeightMat = lw.moe_gate_exps;
+            wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
+            var wu_e: WeightMat = lw.moe_up_exps;
+            wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
+            mat_batch_dispatch(&wg_e, tx_w, txbf_w, txsm_w, thb_w, m, c.expert_ffn_dim, 0, c.expert_ffn_dim);
+            mat_batch_dispatch(&wu_e, tx_w, txbf_w, txsm_w, tup_w, m, c.expert_ffn_dim, 0, c.expert_ffn_dim);
+            j = 0;
+            while j < m {
+                let gp: *f32 = ptr_add(thb_w, j * c.expert_ffn_dim);
+                let up: *const f32 = ptr_add(tup_w, j * c.expert_ffn_dim);
+                var r: u64 = 0;
+                while r < c.expert_ffn_dim { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
+                if exp_dn_bf16 { f32_to_bf16_vec(gp, ptr_add(thbf_w, j * c.expert_ffn_dim), c.expert_ffn_dim); }
+                if exp_dn_sum  { prepare_x_sums(gp, ptr_add(thsm_w, j * exp_g), c.expert_ffn_dim); }
+                j += 1;
+            }
+
+            // 3. Expert Down-projection + accumulate into thread-private acc_w (ZERO locks!)
+            var wd_e: WeightMat = lw.moe_down_exps;
+            wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
+            mat_batch_dispatch(&wd_e, thb_w, thbf_w, thsm_w, tout_w, m, c.dim, 0, c.dim);
+            j = 0;
+            while j < m {
+                let b_dst: u64 = cast(s.moe_assign_b[off + j], u64);
+                let wt_v: f32x16 = splat(f32x16, s.moe_assign_w[off + j]);
+                let dst_a: *f32 = ptr_add(acc_w, b_dst * c.dim);
+                let src_o: *const f32 = ptr_add(tout_w, j * c.dim);
+                var r: u64 = 0;
+                while r < c.dim {
+                    let cur: f32x16 = load_aligned(f32x16, ptr_add(dst_a, r));
+                    store_aligned(ptr_add(dst_a, r), fma(wt_v, load_aligned(f32x16, ptr_add(src_o, r)), cur));
+                    r += 16;
+                }
+                j += 1;
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+
+        // Step 4: Parallel AVX-512 reduction of thread-private accumulators into s.x (or s.xb2 -> hc_combine!)
+        if dim_r0 < dim_r1 {
+            var bi: u64 = 0;
+            while bi < bt {
+                let dst_acc: *f32 = select(lw.has_hc, ptr_add(s.xb2, bi * c.dim), ptr_add(s.x, bi * c.dim));
+                var tw: u64 = 0;
+                while tw < nt {
+                    let src_a: *const f32 = ptr_add(s.moe_t_acc, (tw * PREFILL_TILE + bi) * c.dim);
+                    var r: u64 = dim_r0;
+                    while r + 16 <= dim_r1 {
+                        store_unaligned(ptr_add(dst_acc, r), load_unaligned(f32x16, ptr_add(dst_acc, r)) + load_unaligned(f32x16, ptr_add(src_a, r)));
+                        r += 16;
+                    }
+                    while r < dim_r1 { dst_acc[r] = dst_acc[r] + src_a[r]; r += 1; }
+                    tw += 1;
+                }
+                bi += 1;
+            }
+            if lw.has_hc {
+                hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
+            }
+        }
+        spin_barrier_wait(bar, nt, &my_ep);
+        } // end else (bt > 8)
+    }
+    *epoch = my_ep;
+}
+
 @hot
 @fastmath
 fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
@@ -1501,474 +1985,7 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
 
         // 2f-2h. Post-Attention RMSNorm (OR Qwen4 HC Mix) + FFN (Sparse MoE + Shared Expert OR Dense SwiGLU!)
         if lw.is_moe {
-            let gu_bf16: bool = (bt >= 2 || lw.moe_gate_exps.kind == WeightKind.BF16 || lw.moe_up_exps.kind == WeightKind.BF16 || lw.moe_router.kind == WeightKind.BF16 || (lw.has_shared_exp && (lw.moe_sh_gate.kind == WeightKind.BF16 || lw.moe_sh_up.kind == WeightKind.BF16)));
-            let gu_sum: bool = (kind_needs_x_sum(lw.moe_gate_exps.kind) || kind_needs_x_sum(lw.moe_up_exps.kind) || kind_needs_x_sum(lw.moe_router.kind) || (lw.has_shared_exp && (kind_needs_x_sum(lw.moe_sh_gate.kind) || kind_needs_x_sum(lw.moe_sh_up.kind))));
-            if lw.has_hc {
-                hc_mix_parallel(c, s, bar, wid, nt, &my_ep, s.hc_res, bt, &lw.hc_ffn_norm, &lw.hc_ffn_down_inject, &lw.hc_ffn_up, true, gu_bf16, gu_sum);
-            } else {
-                b = wid;
-                while b < bt {
-                    rmsnorm_prepare(
-                        ptr_add(s.x, b * c.dim), &lw.post_norm,
-                        ptr_add(s.xb, b * c.dim), ptr_add(s.xb_bf16, b * c.dim), ptr_add(s.x_sum, b * dim_g),
-                        c.dim, c.rms_eps, gu_bf16, gu_sum,
-                    );
-                    b += nt;
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-            }
-
-            // Router logits [bt, n_experts]
-            let rr0: u64 = (c.n_experts * wid) / nt;
-            let rr1: u64 = (c.n_experts * (wid + 1)) / nt;
-            if rr0 < rr1 {
-                mat_batch_dispatch(&lw.moe_router, s.xb, s.xb_bf16, s.x_sum, s.moe_logits, bt, c.n_experts, rr0, rr1);
-            }
-            spin_barrier_wait(bar, nt, &my_ep);
-
-            // Per-token Softmax + Top-K (norm_topk_prob=true) + shared expert sigmoid gate
-            let k_top: u64 = c.n_experts_used;
-            b = wid;
-            while b < bt {
-                let lg: *f32 = ptr_add(s.moe_logits, b * c.n_experts);
-                var mx: f32 = lg[0];
-                var ei: u64 = 1;
-                while ei < c.n_experts { if lg[ei] > mx { mx = lg[ei]; } ei += 1; }
-                var sum_e: f32 = 0.0;
-                ei = 0;
-                while ei < c.n_experts {
-                    let ev: f32 = expf(lg[ei] - mx);
-                    lg[ei] = ev;
-                    sum_e += ev;
-                    ei += 1;
-                }
-                let inv_se: f32 = 1.0 / sum_e;
-                ei = 0;
-                while ei < c.n_experts { lg[ei] = lg[ei] * inv_se; ei += 1; }
-
-                // Select Top-K experts
-                let ids_b: *u32 = ptr_add(s.moe_top_ids, b * k_top);
-                let w_b: *f32   = ptr_add(s.moe_top_w,   b * k_top);
-                var w_sum: f32 = 0.0;
-                var ki: u64 = 0;
-                while ki < k_top {
-                    var best_v: f32 = -1.0;
-                    var best_i: u64 = 0;
-                    ei = 0;
-                    while ei < c.n_experts {
-                        if lg[ei] > best_v { best_v = lg[ei]; best_i = ei; }
-                        ei += 1;
-                    }
-                    ids_b[ki] = cast(best_i, u32);
-                    w_b[ki] = best_v;
-                    w_sum += best_v;
-                    lg[best_i] = -2.0;
-                    ki += 1;
-                }
-                let inv_ws: f32 = select(w_sum > 1e-12, 1.0 / w_sum, 1.0);
-                ki = 0;
-                while ki < k_top { w_b[ki] = w_b[ki] * inv_ws; ki += 1; }
-
-                if lw.has_shared_exp {
-                    let xb_b: *const f32 = ptr_add(s.xb, b * c.dim);
-                    var acc_g: f32x16 = splat(f32x16, 0.0);
-                    var di: u64 = 0;
-                    while di < c.dim {
-                        acc_g = fma(load_aligned(f32x16, ptr_add(xb_b, di)), load_16_f32(lw.moe_sh_gate_inp.kind, lw.moe_sh_gate_inp.data, di), acc_g);
-                        di += 16;
-                    }
-                    s.moe_sh_gate[b] = safe_sigmoid(hsum(acc_g));
-                }
-                b += nt;
-            }
-            spin_barrier_wait(bar, nt, &my_ep);
-
-            // Fast path: bt == 1 (Decode) uses cache-resident single-token path;
-            //            bt > 1  (Prefill) uses Batched Shared Expert + Grouped Batch Routed Experts!
-            let max_ef: u64 = max(c.expert_ffn_dim, c.shared_ffn_dim);
-            let max_ef_g: u64 = max_ef >> 5;
-            let exp_g: u64 = c.expert_ffn_dim >> 5;
-            let sh_dim: u64 = select(c.shared_ffn_dim > 0, c.shared_ffn_dim, c.expert_ffn_dim);
-            let sh_g: u64 = sh_dim >> 5;
-            let n_slots: u64 = select(lw.has_shared_exp, k_top + 1, k_top);
-            let exp_dn_bf16: bool = (bt >= 2 || lw.moe_down_exps.kind == WeightKind.BF16);
-            let exp_dn_sum: bool  = kind_needs_x_sum(lw.moe_down_exps.kind);
-            let sh_dn_bf16: bool  = (lw.has_shared_exp && (bt >= 2 || lw.moe_sh_down.kind == WeightKind.BF16));
-            let sh_dn_sum: bool   = (lw.has_shared_exp && kind_needs_x_sum(lw.moe_sh_down.kind));
-
-            if bt == 1 {
-                let tot_tasks: u64 = k_top * exp_g + select(lw.has_shared_exp, sh_g, 0);
-                let t0: u64 = (tot_tasks * wid) / nt;
-                let t1: u64 = (tot_tasks * (wid + 1)) / nt;
-                let xb_t: *const f32   = s.xb;
-                let xbf_t: *const bf16 = s.xb_bf16;
-                let xsm_t: *const f32  = s.x_sum;
-                let ids_t: *const u32  = s.moe_top_ids;
-                let w_t: *const f32    = s.moe_top_w;
-
-                // Phase A: Gate + Up + SwiGLU + x_sum across all (K routed + 1 shared) experts!
-                var slot_off: u64 = 0;
-                var sl: u64 = 0;
-                while sl < n_slots {
-                    let is_sh: bool = (sl == k_top);
-                    let sl_g: u64 = select(is_sh, sh_g, exp_g);
-                    let lo_g: u64 = max(t0, slot_off);
-                    let hi_g: u64 = min(t1, slot_off + sl_g);
-                    if lo_g < hi_g {
-                        let g0: u64 = lo_g - slot_off;
-                        let g1: u64 = hi_g - slot_off;
-                        let r0: u64 = g0 << 5;
-                        let r1: u64 = g1 << 5;
-                        let hb_p: *f32 = ptr_add(s.moe_hb, sl * max_ef);
-                        let up_p: *f32 = ptr_add(s.moe_up, sl * max_ef);
-                        if is_sh {
-                            matvec_dispatch(&lw.moe_sh_gate, xb_t, xbf_t, xsm_t, hb_p, r0, r1);
-                            matvec_dispatch(&lw.moe_sh_up,   xb_t, xbf_t, xsm_t, up_p, r0, r1);
-                        } else {
-                            let eid: u64 = cast(ids_t[sl], u64);
-                            var wg_e: WeightMat = lw.moe_gate_exps;
-                            wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
-                            var wu_e: WeightMat = lw.moe_up_exps;
-                            wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
-                            matvec_dispatch(&wg_e, xb_t, xbf_t, xsm_t, hb_p, r0, r1);
-                            matvec_dispatch(&wu_e, xb_t, xbf_t, xsm_t, up_p, r0, r1);
-                        }
-                        var rr: u64 = r0;
-                        while rr < r1 { hb_p[rr] = safe_silu(hb_p[rr]) * up_p[rr]; rr += 1; }
-                        let need_b: bool = select(is_sh, sh_dn_bf16, exp_dn_bf16);
-                        let need_s: bool = select(is_sh, sh_dn_sum, exp_dn_sum);
-                        if need_b { f32_to_bf16_vec(ptr_add(hb_p, r0), ptr_add(s.moe_hb_bf16, sl * max_ef + r0), r1 - r0); }
-                        if need_s { prepare_x_sums(ptr_add(hb_p, r0), ptr_add(s.moe_hb_sum, sl * max_ef_g + g0), r1 - r0); }
-                    }
-                    slot_off += sl_g;
-                    sl += 1;
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-
-                // Phase B: Down-projections + Weighted Sum + Residual Add (disjoint dim_r0..dim_r1 per thread!)
-                if dim_r0 < dim_r1 {
-                    let acc_p: *f32 = s.xb2;
-                    var r: u64 = dim_r0;
-                    while r < dim_r1 { acc_p[r] = 0.0; r += 1; }
-
-                    sl = 0;
-                    while sl < n_slots {
-                        let is_sh: bool = (sl == k_top);
-                        let hb_p: *const f32   = ptr_add(s.moe_hb, sl * max_ef);
-                        let hbf_p: *const bf16 = ptr_add(s.moe_hb_bf16, sl * max_ef);
-                        let hsm_p: *const f32  = ptr_add(s.moe_hb_sum, sl * max_ef_g);
-                        var wt: f32 = 0.0;
-                        if is_sh {
-                            wt = s.moe_sh_gate[0];
-                            matvec_dispatch(&lw.moe_sh_down, hb_p, hbf_p, hsm_p, s.moe_tmp, dim_r0, dim_r1);
-                        } else {
-                            wt = w_t[sl];
-                            let eid: u64 = cast(ids_t[sl], u64);
-                            var wd_e: WeightMat = lw.moe_down_exps;
-                            wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
-                            matvec_dispatch(&wd_e, hb_p, hbf_p, hsm_p, s.moe_tmp, dim_r0, dim_r1);
-                        }
-                        r = dim_r0;
-                        while r < dim_r1 { acc_p[r] = fma(wt, s.moe_tmp[r], acc_p[r]); r += 1; }
-                        sl += 1;
-                    }
-
-                    if lw.has_hc {
-                        hc_combine_slice(s.hc_res, acc_p, s.hc_inj, 1, c.hc_mult, c.dim, dim_r0, dim_r1);
-                    } else {
-                        r = dim_r0;
-                        while r < dim_r1 { s.x[r] = s.x[r] + acc_p[r]; r += 1; }
-                    }
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-            } else {
-                // ==================== Grouped Batch MoE Prefill (bt up to 64!) ====================
-                // Step 1: Batched Shared Expert (reads Q8_0 shared weights ONCE for all bt tokens!)
-                if lw.has_shared_exp {
-                    let sg0: u64 = (sh_g * wid) / nt;
-                    let sg1: u64 = (sh_g * (wid + 1)) / nt;
-                    let sr0: u64 = sg0 << 5;
-                    let sr1: u64 = sg1 << 5;
-                    if sr0 < sr1 {
-                        mat_batch_dispatch(&lw.moe_sh_gate, s.xb, s.xb_bf16, s.x_sum, s.moe_sh_hb, bt, sh_dim, sr0, sr1);
-                        mat_batch_dispatch(&lw.moe_sh_up,   s.xb, s.xb_bf16, s.x_sum, s.moe_sh_up, bt, sh_dim, sr0, sr1);
-                        b = 0;
-                        while b < bt {
-                            let gp: *f32 = ptr_add(s.moe_sh_hb, b * sh_dim);
-                            let up: *const f32 = ptr_add(s.moe_sh_up, b * sh_dim);
-                            var r: u64 = sr0;
-                            while r < sr1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
-                            if sh_dn_bf16 { f32_to_bf16_vec(ptr_add(gp, sr0), ptr_add(s.moe_sh_hb_bf16, b * sh_dim + sr0), sr1 - sr0); }
-                            if sh_dn_sum  { prepare_x_sums(ptr_add(gp, sr0), ptr_add(s.moe_sh_hb_sum, b * sh_g + sg0), sr1 - sr0); }
-                            b += 1;
-                        }
-                    }
-                    spin_barrier_wait(bar, nt, &my_ep);
-
-                    if dim_r0 < dim_r1 {
-                        mat_batch_dispatch(&lw.moe_sh_down, s.moe_sh_hb, s.moe_sh_hb_bf16, s.moe_sh_hb_sum, s.xb2, bt, c.dim, dim_r0, dim_r1);
-                        b = 0;
-                        while b < bt {
-                            let src_o: *f32 = ptr_add(s.xb2, b * c.dim);
-                            let gw: f32 = s.moe_sh_gate[b];
-                            if lw.has_hc {
-                                var r: u64 = dim_r0;
-                                while r < dim_r1 { src_o[r] = src_o[r] * gw; r += 1; }
-                            } else {
-                                let dst_x: *f32 = ptr_add(s.x, b * c.dim);
-                                var r: u64 = dim_r0;
-                                while r < dim_r1 { dst_x[r] = fma(gw, src_o[r], dst_x[r]); r += 1; }
-                            }
-                            b += 1;
-                        }
-                    }
-                } else if lw.has_hc && dim_r0 < dim_r1 {
-                    b = 0;
-                    while b < bt {
-                        let z_p: *f32 = ptr_add(s.xb2, b * c.dim);
-                        var r: u64 = dim_r0;
-                        while r < dim_r1 { z_p[r] = 0.0; r += 1; }
-                        b += 1;
-                    }
-                }
-
-                // Step 2: Thread 0 builds compact expert -> token-list grouping table (O(bt * K))
-                if wid == 0 {
-                    var ei: u64 = 0;
-                    while ei < c.n_experts { s.moe_exp_cnt[ei] = 0; ei += 1; }
-                    var bi: u64 = 0;
-                    while bi < bt {
-                        let ids_b: *const u32 = ptr_add(s.moe_top_ids, bi * k_top);
-                        var ki: u64 = 0;
-                        while ki < k_top {
-                            let e: u64 = cast(ids_b[ki], u64);
-                            s.moe_exp_cnt[e] = s.moe_exp_cnt[e] + 1;
-                            ki += 1;
-                        }
-                        bi += 1;
-                    }
-                    var n_act: u64 = 0;
-                    var cur_off: u32 = 0;
-                    ei = 0;
-                    while ei < c.n_experts {
-                        let cnt: u32 = s.moe_exp_cnt[ei];
-                        s.moe_exp_off[ei] = cur_off;
-                        if cnt > 0 {
-                            s.moe_active_e[n_act] = cast(ei, u32);
-                            n_act += 1;
-                            cur_off += cnt;
-                        }
-                        s.moe_exp_cnt[ei] = 0; // reuse as write cursor
-                        ei += 1;
-                    }
-                    s.moe_exp_off[c.n_experts] = cur_off;
-                    s.moe_n_active[0] = n_act;
-                    s.moe_work_idx[0] = 0;
-
-                    bi = 0;
-                    while bi < bt {
-                        let ids_b: *const u32 = ptr_add(s.moe_top_ids, bi * k_top);
-                        let w_b: *const f32   = ptr_add(s.moe_top_w,   bi * k_top);
-                        var ki: u64 = 0;
-                        while ki < k_top {
-                            let e: u64 = cast(ids_b[ki], u64);
-                            let dst_pos: u64 = cast(s.moe_exp_off[e] + s.moe_exp_cnt[e], u64);
-                            s.moe_exp_cnt[e] = s.moe_exp_cnt[e] + 1;
-                            s.moe_assign_b[dst_pos] = cast(bi, u32);
-                            s.moe_assign_w[dst_pos] = w_b[ki];
-                            ki += 1;
-                        }
-                        bi += 1;
-                    }
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-
-                // Step 3: Fine-Grained Row-Parallel MoE for small verify batches (bt <= 8: 100% load balance across all threads!),
-                //         OR Lock-Free Expert-Parallel Work-Stealing for large prefill tiles (bt > 8)!
-                let n_act: u64 = s.moe_n_active[0];
-                let dim_g_a: u64 = max(c.dim >> 5, 4);
-                let max_ef_g_a: u64 = max(max_ef >> 5, 4);
-
-                if bt <= 8 {
-                    let tot_slots: u64 = bt * k_top;
-                    // 3a. Parallel gather of token activations into contiguous expert-grouped slots [0..tot_slots)
-                    var sl_i: u64 = wid;
-                    while sl_i < tot_slots {
-                        let b_src: u64 = cast(s.moe_assign_b[sl_i], u64);
-                        mem_copy(cast(ptr_add(s.moe_v_x, sl_i * c.dim), *u8), cast(ptr_add(s.xb, b_src * c.dim), *const u8), c.dim * 4);
-                        if gu_bf16 { mem_copy(cast(ptr_add(s.moe_v_xbf, sl_i * c.dim), *u8), cast(ptr_add(s.xb_bf16, b_src * c.dim), *const u8), c.dim * 2); }
-                        if gu_sum  { mem_copy(cast(ptr_add(s.moe_v_xsm, sl_i * dim_g_a), *u8), cast(ptr_add(s.x_sum, b_src * dim_g), *const u8), dim_g * 4); }
-                        sl_i += nt;
-                    }
-                    spin_barrier_wait(bar, nt, &my_ep);
-
-                    // 3b. Phase A: Fine-grained (expert, 32-row group) Gate + Up + SwiGLU across ALL 12 threads!
-                    let tot_a: u64 = n_act * exp_g;
-                    let a0: u64 = (tot_a * wid) / nt;
-                    let a1: u64 = (tot_a * (wid + 1)) / nt;
-                    var ai_i: u64 = 0;
-                    while ai_i < n_act {
-                        let base_g: u64 = ai_i * exp_g;
-                        let lo_g: u64 = max(a0, base_g);
-                        let hi_g: u64 = min(a1, base_g + exp_g);
-                        if lo_g < hi_g {
-                            let g0: u64 = lo_g - base_g;
-                            let g1: u64 = hi_g - base_g;
-                            let r0: u64 = g0 << 5;
-                            let r1: u64 = g1 << 5;
-                            let eid: u64 = cast(s.moe_active_e[ai_i], u64);
-                            let off: u64 = cast(s.moe_exp_off[eid], u64);
-                            let m: u64   = cast(s.moe_exp_cnt[eid], u64);
-                            var wg_e: WeightMat = lw.moe_gate_exps;
-                            wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
-                            var wu_e: WeightMat = lw.moe_up_exps;
-                            wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
-                            let vx: *const f32   = ptr_add(s.moe_v_x,   off * c.dim);
-                            let vxbf: *const bf16 = ptr_add(s.moe_v_xbf, off * c.dim);
-                            let vxsm: *const f32 = ptr_add(s.moe_v_xsm, off * dim_g_a);
-                            let vhb: *f32        = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
-                            let vup: *f32        = ptr_add(s.moe_v_up,  off * c.expert_ffn_dim);
-                            mat_batch_dispatch(&wg_e, vx, vxbf, vxsm, vhb, m, c.expert_ffn_dim, r0, r1);
-                            mat_batch_dispatch(&wu_e, vx, vxbf, vxsm, vup, m, c.expert_ffn_dim, r0, r1);
-                            var j: u64 = 0;
-                            while j < m {
-                                let gp: *f32 = ptr_add(vhb, j * c.expert_ffn_dim);
-                                let up: *const f32 = ptr_add(vup, j * c.expert_ffn_dim);
-                                var r: u64 = r0;
-                                while r < r1 { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
-                                if exp_dn_bf16 { f32_to_bf16_vec(ptr_add(gp, r0), ptr_add(s.moe_v_hbf, (off + j) * c.expert_ffn_dim + r0), r1 - r0); }
-                                if exp_dn_sum  { prepare_x_sums(ptr_add(gp, r0), ptr_add(s.moe_v_hsm, (off + j) * exp_g + g0), r1 - r0); }
-                                j += 1;
-                            }
-                        }
-                        ai_i += 1;
-                    }
-                    spin_barrier_wait(bar, nt, &my_ep);
-
-                    // 3c. Phase B: Disjoint-column Down-projection + Direct Weighted Accumulate (ZERO reduction!)
-                    if dim_r0 < dim_r1 {
-                        let vout_w: *f32 = ptr_add(s.moe_v_out, wid * 8 * c.dim);
-                        ai_i = 0;
-                        while ai_i < n_act {
-                            let eid: u64 = cast(s.moe_active_e[ai_i], u64);
-                            let off: u64 = cast(s.moe_exp_off[eid], u64);
-                            let m: u64   = cast(s.moe_exp_cnt[eid], u64);
-                            var wd_e: WeightMat = lw.moe_down_exps;
-                            wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
-                            let vhb: *const f32   = ptr_add(s.moe_v_hb,  off * c.expert_ffn_dim);
-                            let vhbf: *const bf16 = ptr_add(s.moe_v_hbf, off * c.expert_ffn_dim);
-                            let vhsm: *const f32  = ptr_add(s.moe_v_hsm, off * exp_g);
-                            mat_batch_dispatch(&wd_e, vhb, vhbf, vhsm, vout_w, m, c.dim, dim_r0, dim_r1);
-                            var j: u64 = 0;
-                            while j < m {
-                                let b_dst: u64 = cast(s.moe_assign_b[off + j], u64);
-                                let wt: f32 = s.moe_assign_w[off + j];
-                                let dst_acc: *f32 = select(lw.has_hc, ptr_add(s.xb2, b_dst * c.dim), ptr_add(s.x, b_dst * c.dim));
-                                let src_o: *const f32 = ptr_add(vout_w, j * c.dim);
-                                var r: u64 = dim_r0;
-                                while r < dim_r1 { dst_acc[r] = fma(wt, src_o[r], dst_acc[r]); r += 1; }
-                                j += 1;
-                            }
-                            ai_i += 1;
-                        }
-                        if lw.has_hc {
-                            hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
-                        }
-                    }
-                    spin_barrier_wait(bar, nt, &my_ep);
-                } else {
-                let acc_w: *f32   = ptr_add(s.moe_t_acc, wid * PREFILL_TILE * c.dim);
-                let tx_w: *f32    = ptr_add(s.moe_t_x,   wid * PREFILL_TILE * c.dim);
-                let txbf_w: *bf16 = ptr_add(s.moe_t_xbf, wid * PREFILL_TILE * c.dim);
-                let txsm_w: *f32  = ptr_add(s.moe_t_xsm, wid * PREFILL_TILE * dim_g_a);
-                let thb_w: *f32   = ptr_add(s.moe_t_hb,  wid * PREFILL_TILE * max_ef);
-                let tup_w: *f32   = ptr_add(s.moe_t_up,  wid * PREFILL_TILE * max_ef);
-                let thbf_w: *bf16 = ptr_add(s.moe_t_hbf, wid * PREFILL_TILE * max_ef);
-                let thsm_w: *f32  = ptr_add(s.moe_t_hsm, wid * PREFILL_TILE * max_ef_g_a);
-                let tout_w: *f32  = ptr_add(s.moe_t_out, wid * PREFILL_TILE * c.dim);
-                mem_zero(cast(acc_w, *u8), bt * c.dim * 4);
-
-                loop {
-                    let ai: u64 = atomic_add(cast(s.moe_work_idx, *alias u64), 1, relaxed);
-                    if ai >= n_act { break; }
-                    let eid: u64 = cast(s.moe_active_e[ai], u64);
-                    let off: u64 = cast(s.moe_exp_off[eid], u64);
-                    let m: u64   = cast(s.moe_exp_cnt[eid], u64);
-
-                    // 1. Gather m token activations into thread-private contiguous scratch
-                    var j: u64 = 0;
-                    while j < m {
-                        let b_src: u64 = cast(s.moe_assign_b[off + j], u64);
-                        mem_copy(cast(ptr_add(tx_w, j * c.dim), *u8), cast(ptr_add(s.xb, b_src * c.dim), *const u8), c.dim * 4);
-                        if gu_bf16 { mem_copy(cast(ptr_add(txbf_w, j * c.dim), *u8), cast(ptr_add(s.xb_bf16, b_src * c.dim), *const u8), c.dim * 2); }
-                        if gu_sum  { mem_copy(cast(ptr_add(txsm_w, j * dim_g), *u8), cast(ptr_add(s.x_sum, b_src * dim_g), *const u8), dim_g * 4); }
-                        j += 1;
-                    }
-
-                    // 2. Expert Gate + Up + SwiGLU across all m tokens (`vdpbf16ps` when m >= 2!)
-                    var wg_e: WeightMat = lw.moe_gate_exps;
-                    wg_e.data = ptr_add(wg_e.data, eid * lw.moe_gate_stride);
-                    var wu_e: WeightMat = lw.moe_up_exps;
-                    wu_e.data = ptr_add(wu_e.data, eid * lw.moe_up_stride);
-                    mat_batch_dispatch(&wg_e, tx_w, txbf_w, txsm_w, thb_w, m, c.expert_ffn_dim, 0, c.expert_ffn_dim);
-                    mat_batch_dispatch(&wu_e, tx_w, txbf_w, txsm_w, tup_w, m, c.expert_ffn_dim, 0, c.expert_ffn_dim);
-                    j = 0;
-                    while j < m {
-                        let gp: *f32 = ptr_add(thb_w, j * c.expert_ffn_dim);
-                        let up: *const f32 = ptr_add(tup_w, j * c.expert_ffn_dim);
-                        var r: u64 = 0;
-                        while r < c.expert_ffn_dim { gp[r] = safe_silu(gp[r]) * up[r]; r += 1; }
-                        if exp_dn_bf16 { f32_to_bf16_vec(gp, ptr_add(thbf_w, j * c.expert_ffn_dim), c.expert_ffn_dim); }
-                        if exp_dn_sum  { prepare_x_sums(gp, ptr_add(thsm_w, j * exp_g), c.expert_ffn_dim); }
-                        j += 1;
-                    }
-
-                    // 3. Expert Down-projection + accumulate into thread-private acc_w (ZERO locks!)
-                    var wd_e: WeightMat = lw.moe_down_exps;
-                    wd_e.data = ptr_add(wd_e.data, eid * lw.moe_down_stride);
-                    mat_batch_dispatch(&wd_e, thb_w, thbf_w, thsm_w, tout_w, m, c.dim, 0, c.dim);
-                    j = 0;
-                    while j < m {
-                        let b_dst: u64 = cast(s.moe_assign_b[off + j], u64);
-                        let wt_v: f32x16 = splat(f32x16, s.moe_assign_w[off + j]);
-                        let dst_a: *f32 = ptr_add(acc_w, b_dst * c.dim);
-                        let src_o: *const f32 = ptr_add(tout_w, j * c.dim);
-                        var r: u64 = 0;
-                        while r < c.dim {
-                            let cur: f32x16 = load_aligned(f32x16, ptr_add(dst_a, r));
-                            store_aligned(ptr_add(dst_a, r), fma(wt_v, load_aligned(f32x16, ptr_add(src_o, r)), cur));
-                            r += 16;
-                        }
-                        j += 1;
-                    }
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-
-                // Step 4: Parallel AVX-512 reduction of thread-private accumulators into s.x (or s.xb2 -> hc_combine!)
-                if dim_r0 < dim_r1 {
-                    var bi: u64 = 0;
-                    while bi < bt {
-                        let dst_acc: *f32 = select(lw.has_hc, ptr_add(s.xb2, bi * c.dim), ptr_add(s.x, bi * c.dim));
-                        var tw: u64 = 0;
-                        while tw < nt {
-                            let src_a: *const f32 = ptr_add(s.moe_t_acc, (tw * PREFILL_TILE + bi) * c.dim);
-                            var r: u64 = dim_r0;
-                            while r + 16 <= dim_r1 {
-                                store_unaligned(ptr_add(dst_acc, r), load_unaligned(f32x16, ptr_add(dst_acc, r)) + load_unaligned(f32x16, ptr_add(src_a, r)));
-                                r += 16;
-                            }
-                            while r < dim_r1 { dst_acc[r] = dst_acc[r] + src_a[r]; r += 1; }
-                            tw += 1;
-                        }
-                        bi += 1;
-                    }
-                    if lw.has_hc {
-                        hc_combine_slice(s.hc_res, s.xb2, s.hc_inj, bt, c.hc_mult, c.dim, dim_r0, dim_r1);
-                    }
-                }
-                spin_barrier_wait(bar, nt, &my_ep);
-                } // end else (bt > 8)
-            }
+            moe_block(c, lw, s, bar, wid, nt, &my_ep, bt);
         } else {
             // 2f. Post-Attention RMSNorm for all bt tokens
             let gu_bf16: bool = (bt >= 2 || lw.w_gate.kind == WeightKind.BF16 || lw.w_up.kind == WeightKind.BF16);
@@ -2116,6 +2133,56 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     }
 }
 
+// The GPU engine as a job for the thread pool: thread 0 drives the GPU, the others wait for MoE layers that run on the CPU
+struct GpuHostCtx {
+    mw: *const ModelWeights,
+    s: *RunState,
+    bar: *SpinBarrier,
+    nt: u64,
+    tokens: *const u32,
+    n_tok: u64,
+    pos0: u64,
+    logits: *f32,
+    epoch: u64, // of thread 0
+    layer: u64, // next layer for the CPU, or n_layers at the end
+    bt: u64,
+}
+
+fn gpu_host_moe(raw: *u8, layer: u64, x: *f32, bt: u64) -> void {
+    let ctx: *GpuHostCtx = cast(raw, *GpuHostCtx);
+    let c: *const ModelConfig = &ctx.mw.cfg;
+    let s: *RunState = ctx.s;
+    let own_x: *f32 = s.x;
+    var done: u64 = 0;
+    while done < bt {
+        s.x = ptr_add(x, done * c.dim);
+        ctx.layer = layer;
+        ctx.bt = min(bt - done, PREFILL_TILE);
+        spin_barrier_wait(ctx.bar, ctx.nt, &ctx.epoch);
+        moe_block(c, &ctx.mw.layers[layer], s, ctx.bar, 0, ctx.nt, &ctx.epoch, ctx.bt);
+        done += ctx.bt;
+    }
+    s.x = own_x;
+}
+
+fn gpu_host_worker(raw: *u8, wid: u64) -> void {
+    let ctx: *GpuHostCtx = cast(raw, *GpuHostCtx);
+    let c: *const ModelConfig = &ctx.mw.cfg;
+    if wid == 0 {
+        var cpu_moe: GpuCpuMoe = GpuCpuMoe { run: gpu_host_moe, ctx: raw };
+        gpu_model_forward(ctx.s.gpu, ctx.mw, ctx.tokens, ctx.n_tok, ctx.pos0, ctx.logits, &cpu_moe);
+        ctx.layer = c.n_layers;
+        spin_barrier_wait(ctx.bar, ctx.nt, &ctx.epoch);
+        return;
+    }
+    var my_ep: u64 = 0;
+    loop {
+        spin_barrier_wait(ctx.bar, ctx.nt, &my_ep);
+        if ctx.layer == c.n_layers { break; }
+        moe_block(c, &ctx.mw.layers[ctx.layer], ctx.s, ctx.bar, wid, ctx.nt, &my_ep, ctx.bt);
+    }
+}
+
 fn transformer_forward_batch(
     mw: *const ModelWeights, s: *RunState,
     pool: *ThreadPool, nt: u64,
@@ -2123,7 +2190,19 @@ fn transformer_forward_batch(
     pos0: u64, compute_logits: bool,
 ) -> void {
     if s.gpu != null {
-        gpu_model_forward(s.gpu, mw, tokens, n_tok, pos0, select(compute_logits, s.logits, null));
+        let logits: *f32 = select(compute_logits, s.logits, null);
+        if mw.cfg.n_experts == 0 || s.gpu.expert_layers == mw.cfg.n_layers {
+            gpu_model_forward(s.gpu, mw, tokens, n_tok, pos0, logits, null);
+            return;
+        }
+        var bar: SpinBarrier;
+        bar.arrived = 0;
+        bar.epoch = 0;
+        bar.next_slice = 0;
+        var ctx: GpuHostCtx = GpuHostCtx {
+            mw: mw, s: s, bar: &bar, nt: nt, tokens: tokens, n_tok: n_tok, pos0: pos0, logits: logits, epoch: 0, layer: 0, bt: 0,
+        };
+        thread_pool_run(pool, gpu_host_worker, cast(&ctx, *alias u8));
         return;
     }
     var done: u64 = 0;

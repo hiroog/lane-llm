@@ -1,4 +1,4 @@
-// src/gpu_kernels.lane — NVIDIA GPU kernels for dense Qwen3 and Qwen3.5 (built separately into bin/lane-llm-gpu.ptx)
+// src/gpu_kernels.lane — NVIDIA GPU kernels for Qwen3, Qwen3.5 and Qwen3.6 MoE (built separately into bin/lane-llm-gpu.ptx)
 // Started by gpu_model.lane, which also checks the shape limits these kernels rely on. Group sizes were tuned on an RTX 5060 Ti.
 
 const GEMM_ROWS: u64 = 128;    // each gemm group computes GEMM_ROWS outputs ...
@@ -11,16 +11,19 @@ const SCORE_CHUNK: u64 = 512; // attention handles this many past positions at a
 // 32 bytes; each half of a chunk (16 weights) is one u32x4 load. The n-bit value q goes straight into the top mantissa
 // bits of a float in [1, 2), giving 1 + q / 2^n exactly, so no integer-to-float conversion is needed.
 //   Q4_K: 144-byte blocks as in GGUF: 16 bytes of scales, then 128 bytes with 4 bits per weight.
-//   Q5_K: 176-byte blocks: as Q4_K, then 32 bytes with the upper bits, rearranged by gpu_model.lane (one u32 holds
-//         those of the same half of chunks 2c and 2c + 1).
-//   Q6_K: rearranged by gpu_model.lane into 208-byte blocks: 128 bytes with the low 4 bits in Q4_K order, 64 bytes
-//         with the upper 2 bits (one u32 per half chunk), 16 i8 scales. One f16 scale per block follows the last block.
+// The kernel `repack` rearranges the other formats from their GGUF layout when they are loaded:
+//   Q5_K: 176-byte blocks: as Q4_K, then 32 bytes with the upper bits (one u32 holds those of the same half of chunks
+//         2c and 2c + 1).
+//   Q6_K: 208-byte blocks: 128 bytes with the low 4 bits in Q4_K order, 64 bytes with the upper 2 bits (one u32 per
+//         half chunk), 16 i8 scales. One f16 scale per block follows the last block.
+//   Q8_0: 272-byte blocks: 256 i8 weights, 8 f16 scales (one per chunk).
 //   F32:  plain floats, for small matrices in any other format.
 
 const W_Q4: u32 = 0;
 const W_Q5: u32 = 1;
 const W_Q6: u32 = 2;
 const W_F32: u32 = 3;
+const W_Q8: u32 = 4;
 
 // weight = mul * (1 + q / 2^n) + add
 struct Scale {
@@ -32,6 +35,7 @@ struct Scale {
 fn block_ptr(w: *const u8, block: u64, kind: u32) -> *const u8 {
     if kind == W_Q6 { return ptr_add(w, block * 208); }
     if kind == W_Q5 { return ptr_add(w, block * 176); }
+    if kind == W_Q8 { return ptr_add(w, block * 272); }
     return ptr_add(w, block * 144);
 }
 
@@ -43,6 +47,10 @@ fn half_scale(w: *const u8, n_blocks: u64, block: u64, chunk: u64, part: u64, ki
         let sc: i32 = cast(cast(ptr_add(p, 192), *const i8)[chunk * 2 + part], i32);
         let mul: f32 = d * cast(sc, f32) * 64.0;
         return Scale { mul: mul, add: mul * -1.5 }; // (q - 32) / 64 = (1 + q / 64) - 1.5
+    }
+    if kind == W_Q8 {
+        let mul: f32 = cast(cast(ptr_add(p, 256), *const f16)[chunk], f32) * 256.0;
+        return Scale { mul: mul, add: mul * -1.5 }; // q is stored as q + 128
     }
     let head: u32x4 = load_aligned(u32x4, cast(p, *const u32));
     let d: f32 = cast(cast(p, *const f16)[0], f32);
@@ -58,11 +66,15 @@ fn half_scale(w: *const u8, n_blocks: u64, block: u64, chunk: u64, part: u64, ki
     return Scale { mul: mul, add: -mul - dmin * cast(mn, f32) };
 }
 
-// The 16 bytes holding half `part` of chunks 2c and 2c + 1
+// Half `part` of chunk 2c + odd: the low 4 bits of each byte (above them is the other chunk), or with Q8_0 whole bytes
 @inline(always)
-fn low_bits(w: *const u8, block: u64, c: u64, part: u64, kind: u32) -> u32x4 {
+fn low_bits(w: *const u8, block: u64, c: u64, part: u64, odd: u64, kind: u32) -> u32x4 {
     let p: *const u8 = block_ptr(w, block, kind);
-    return load_aligned(u32x4, cast(ptr_add(p, select(kind == W_Q6, 0, 16) + c * 32 + part * 16), *const u32));
+    if kind == W_Q8 {
+        return load_aligned(u32x4, cast(ptr_add(p, c * 64 + odd * 32 + part * 16), *const u32)) ^ splat(u32x4, 0x80808080);
+    }
+    let both: u32x4 = load_aligned(u32x4, cast(ptr_add(p, select(kind == W_Q6, 0, 16) + c * 32 + part * 16), *const u32));
+    return both >> splat(u32x4, cast(odd, u32) * 4);
 }
 
 // Q5_K and Q6_K: the upper bits of half `part` of chunk 2c + odd
@@ -90,6 +102,11 @@ fn decode4(lo: u32, hi: u32, i: u32, s: Scale, kind: u32) -> f32x4 {
         v = [
             bitcast(one | ((a & 31) << 18), f32), bitcast(one | ((a & 0x1F00) << 10), f32),
             bitcast(one | ((a & 0x1F0000) << 2), f32), bitcast(one | ((a >> 6) & 0x7C0000), f32),
+        ];
+    } else if kind == W_Q8 {
+        v = [
+            bitcast(one | ((lo & 255) << 15), f32), bitcast(one | ((lo & 0xFF00) << 7), f32),
+            bitcast(one | ((lo & 0xFF0000) >> 1), f32), bitcast(one | ((lo >> 9) & 0x7F8000), f32),
         ];
     } else {
         v = [
@@ -129,13 +146,13 @@ fn silu(v: f32) -> f32 {
 
 struct Target {
     w: *const u8,
-    y: *f32,
+    y: *f32,    // output of row0
     rows: u64,
     row0: u64,  // first row of this group within the matrix; >= rows when there is nothing to do
     kind: u32,  // W_*
 }
 
-// kinds: 2 bits per matrix
+// kinds: 4 bits per matrix
 @inline(always)
 fn pick_target(
     row0: u64, step: u64, w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
@@ -143,9 +160,9 @@ fn pick_target(
 ) -> Target {
     let r1: u64 = (cast(rows0, u64) + step - 1) / step * step;
     let r2: u64 = r1 + (cast(rows1, u64) + step - 1) / step * step;
-    if row0 < r1 { return Target { w: w0, y: y0, rows: cast(rows0, u64), row0: row0, kind: kinds & 3 }; }
-    if row0 < r2 { return Target { w: w1, y: y1, rows: cast(rows1, u64), row0: row0 - r1, kind: (kinds >> 2) & 3 }; }
-    return Target { w: w2, y: y2, rows: cast(rows2, u64), row0: row0 - r2, kind: (kinds >> 4) & 3 };
+    if row0 < r1 { return Target { w: w0, y: ptr_add(y0, row0), rows: cast(rows0, u64), row0: row0, kind: kinds & 15 }; }
+    if row0 < r2 { return Target { w: w1, y: ptr_add(y1, row0 - r1), rows: cast(rows1, u64), row0: row0 - r1, kind: (kinds >> 4) & 15 }; }
+    return Target { w: w2, y: ptr_add(y2, row0 - r2), rows: cast(rows2, u64), row0: row0 - r2, kind: (kinds >> 8) & 15 };
 }
 
 // ==================== y = W * x for one token ====================
@@ -156,6 +173,9 @@ const INPUT_RMSNORM: u32 = 1; // x := rmsnorm(x) * x2
 const INPUT_SWIGLU: u32 = 2;  // x := silu(x) * x2
 const INPUT_ATTENTION: u32 = 3; // x := the ATT_SEGMENTS partial results of `attention`, joined; x2 = their softmax state
 const GEMV_ROWS: u64 = 8;
+const USED_Q4_Q6: u32 = 5; // formats a kernel can read: bit k for W_* = k
+const USED_Q4_Q5_Q6: u32 = 7;
+const USED_F32_Q8: u32 = 24;
 
 @inline(always)
 fn quad(v: f32x16, i: u64) -> f32x4 {
@@ -179,16 +199,15 @@ fn dot32(t: *const Target, r: u64, sb: u64, n_sb: u64, c: u64, part: u64, x_lo: 
         let p: *const f32 = ptr_add(cast(t.w, *const f32), block * 256 + c * 64 + part * 16);
         return hsum(fma(load_aligned(f32x16, p), x_lo, load_aligned(f32x16, ptr_add(p, 32)) * x_hi));
     }
-    let bits: u32x4 = low_bits(t.w, block, c, part, kind);
-    let s: f32x4 = dot16(bits, high_bits(t.w, block, c, part, 0, kind), half_scale(t.w, n_blocks, block, c * 2, part, kind), x_lo, splat(f32x4, 0.0), kind);
-    return hsum(dot16(bits >> splat(u32x4, 4), high_bits(t.w, block, c, part, 1, kind), half_scale(t.w, n_blocks, block, c * 2 + 1, part, kind), x_hi, s, kind));
+    let s: f32x4 = dot16(low_bits(t.w, block, c, part, 0, kind), high_bits(t.w, block, c, part, 0, kind), half_scale(t.w, n_blocks, block, c * 2, part, kind), x_lo, splat(f32x4, 0.0), kind);
+    return hsum(dot16(low_bits(t.w, block, c, part, 1, kind), high_bits(t.w, block, c, part, 1, kind), half_scale(t.w, n_blocks, block, c * 2 + 1, part, kind), x_hi, s, kind));
 }
 
 @inline(always)
-fn dot_rows(t: *const Target, sb: u64, n_sb: u64, c: u64, part: u64, x_lo: f32x16, x_hi: f32x16, out: *f32, kind: u32) -> void {
+fn dot_rows(t: *const Target, sb: u64, n_sb: u64, c: u64, part: u64, x_lo: f32x16, x_hi: f32x16, out: *f32, width: u64, kind: u32) -> void {
     var r: u64 = 0;
     while r < GEMV_ROWS {
-        out[r * n_sb * 8] = dot32(t, r, sb, n_sb, c, part, x_lo, x_hi, kind);
+        out[r * width] = dot32(t, r, sb, n_sb, c, part, x_lo, x_hi, kind);
         r += 1;
     }
 }
@@ -204,45 +223,103 @@ fn silu16(x: f32x16) -> f32x16 {
     ];
 }
 
-// all_kinds: false if every matrix is Q4_K or Q6_K
+// A work-item's place in its group
+struct Place {
+    id: u64,
+    width: u64,       // work-items per set of rows
+    n_sb: u64,        // blocks of x
+    sb: u64,          // this work-item multiplies half `part` of chunks 2c and 2c + 1 of block sb
+    j: u64,           // c * 2 + part
+    sums: *f32,       // shared memory of this set: [GEMV_ROWS][width]
+    block_sums: *f32, // [GEMV_ROWS][n_sb]
+}
+
+@inline(always)
+fn gemv_place() -> Place {
+    let sums: *f32 = gpu_shared([f32; 4096]);  // [sets][GEMV_ROWS][width]
+    let sums2: *f32 = gpu_shared([f32; 512]);  // [sets][GEMV_ROWS][blocks per row]
+    let width: u64 = cast(gpu_local_size(0), u64);
+    let id: u64 = cast(gpu_local_id(0), u64);
+    let set: u64 = cast(gpu_local_id(1), u64);
+    return Place {
+        id: id, width: width, n_sb: width >> 3, sb: id >> 3, j: id & 7,
+        sums: ptr_add(sums, set * GEMV_ROWS * width), block_sums: ptr_add(sums2, set * width),
+    };
+}
+
+// Position of this work-item's first 16 values in x; the other 16 come 32 later
+@inline(always)
+fn place_off(p: *const Place) -> u64 { return p.sb * 256 + (p.j >> 1) * 64 + (p.j & 1) * 16; }
+
+// 1 / rms(x), where every work-item brings its 32 values
+@inline(always)
+fn gemv_inv_rms(p: *const Place, x_lo: f32x16, x_hi: f32x16, eps: f32) -> f32 {
+    p.sums[p.id] = hsum(x_lo * x_lo + x_hi * x_hi);
+    gpu_barrier();
+    var sum: f32 = 0.0;
+    var i: u64 = 0;
+    while i < 8 { sum = sum + p.sums[p.sb * 8 + i]; i += 1; }
+    if p.j == 0 { p.block_sums[p.sb] = sum; }
+    gpu_barrier();
+    sum = 0.0;
+    i = 0;
+    while i < p.n_sb { sum = sum + p.block_sums[i]; i += 1; }
+    gpu_barrier();
+    return 1.0 / sqrt(sum / cast(p.n_sb * 256, f32) + eps);
+}
+
+// used: bit k is set if format k can occur. Asked for k = 0, 1, .. in turn, so the last one needs no comparison.
+@inline(always)
+fn is_kind(kind: u32, k: u32, used: u32) -> bool {
+    return ((used >> k) & 1) != 0 && ((used >> (k + 1)) == 0 || kind == k);
+}
+
+// GEMV_ROWS rows of t: this work-item's 32 values belong to block sb of the n_sb blocks in a row of the matrix
+@inline(always)
+fn gemv_rows(p: *const Place, t: *const Target, sb: u64, n_sb: u64, x_lo: f32x16, x_hi: f32x16, add_to_y: u32, used: u32) -> void {
+    let c: u64 = p.j >> 1;
+    let part: u64 = p.j & 1;
+    let out: *f32 = ptr_add(p.sums, p.id);
+    if t.row0 < t.rows {
+        if is_kind(t.kind, W_Q4, used) { dot_rows(t, sb, n_sb, c, part, x_lo, x_hi, out, p.width, W_Q4); }
+        else if is_kind(t.kind, W_Q5, used) { dot_rows(t, sb, n_sb, c, part, x_lo, x_hi, out, p.width, W_Q5); }
+        else if is_kind(t.kind, W_Q6, used) { dot_rows(t, sb, n_sb, c, part, x_lo, x_hi, out, p.width, W_Q6); }
+        else if is_kind(t.kind, W_F32, used) { dot_rows(t, sb, n_sb, c, part, x_lo, x_hi, out, p.width, W_F32); }
+        else if is_kind(t.kind, W_Q8, used) { dot_rows(t, sb, n_sb, c, part, x_lo, x_hi, out, p.width, W_Q8); }
+    }
+    gpu_barrier();
+
+    // Add up each row in two steps: 8 values per work-item, then one work-item per row
+    var sum: f32 = 0.0;
+    var i: u64 = 0;
+    while i < 8 { sum = sum + p.sums[p.j * p.width + i * p.n_sb + p.sb]; i += 1; }
+    p.block_sums[p.j * p.n_sb + p.sb] = sum;
+    gpu_barrier();
+    if p.sb == 0 && t.row0 < t.rows {
+        i = 1;
+        while i < p.n_sb { sum = sum + p.block_sums[p.j * p.n_sb + i]; i += 1; }
+        if add_to_y != 0 { sum = sum + t.y[p.j]; }
+        t.y[p.j] = sum;
+    }
+}
+
 @inline(always)
 @fastmath
 fn gemv_body(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
     x: *const f32, x2: *const f32, input: u32, eps: f32, add_to_y: u32, rounds: u32, head_dim: u32,
-    all_kinds: bool,
+    used: u32,
 ) -> void {
-    let sums: *f32 = gpu_shared([f32; 4096]);  // [sets][GEMV_ROWS][width]
-    let sums2: *f32 = gpu_shared([f32; 512]);  // [sets][GEMV_ROWS][blocks per row]
-    let width: u64 = cast(gpu_local_size(0), u64);
-    let n_sb: u64 = width >> 3;
-    let id: u64 = cast(gpu_local_id(0), u64);
-    let set: u64 = cast(gpu_local_id(1), u64);
-    let part_sums: *f32 = ptr_add(sums, set * GEMV_ROWS * width);
-    let block_sums: *f32 = ptr_add(sums2, set * width);
-
-    let sb: u64 = id >> 3;
-    let j: u64 = id & 7;
-    let c: u64 = j >> 1;
-    let part: u64 = j & 1;
-    let off: u64 = sb * 256 + c * 64 + part * 16;
+    let p: Place = gemv_place();
+    let n_sb: u64 = p.n_sb;
+    let off: u64 = place_off(&p);
     var x_lo: f32x16 = load_aligned(f32x16, ptr_add(x, off));
     var x_hi: f32x16 = load_aligned(f32x16, ptr_add(x, off + 32));
     var i: u64 = 0;
     if input != 0 {
         if input == INPUT_RMSNORM {
-            part_sums[id] = hsum(x_lo * x_lo + x_hi * x_hi);
-            gpu_barrier();
-            var sum: f32 = 0.0;
-            while i < 8 { sum = sum + part_sums[sb * 8 + i]; i += 1; }
-            if j == 0 { block_sums[sb] = sum; }
-            gpu_barrier();
-            sum = 0.0;
-            i = 0;
-            while i < n_sb { sum = sum + block_sums[i]; i += 1; }
-            gpu_barrier();
-            let inv: f32x16 = splat(f32x16, 1.0 / sqrt(sum / cast(n_sb * 256, f32) + eps));
+            let inv: f32x16 = splat(f32x16, gemv_inv_rms(&p, x_lo, x_hi, eps));
             x_lo = x_lo * inv;
             x_hi = x_hi * inv;
         }
@@ -282,48 +359,37 @@ fn gemv_body(
     while round < rounds {
         let row0: u64 = cast(gpu_global_id(1) * rounds + round, u64) * GEMV_ROWS;
         let t: Target = pick_target(row0, GEMV_ROWS, w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds);
-        if t.row0 < t.rows {
-            let sums_here: *f32 = ptr_add(part_sums, id);
-            if t.kind == W_Q4 { dot_rows(&t, sb, n_sb, c, part, x_lo, x_hi, sums_here, W_Q4); }
-            else if !all_kinds || t.kind == W_Q6 { dot_rows(&t, sb, n_sb, c, part, x_lo, x_hi, sums_here, W_Q6); }
-            else if t.kind == W_Q5 { dot_rows(&t, sb, n_sb, c, part, x_lo, x_hi, sums_here, W_Q5); }
-            else { dot_rows(&t, sb, n_sb, c, part, x_lo, x_hi, sums_here, W_F32); }
-        }
-        gpu_barrier();
-
-        // Add up each row in two steps: 8 values per work-item, then one work-item per row
-        var sum: f32 = 0.0;
-        i = 0;
-        while i < 8 { sum = sum + part_sums[j * width + i * n_sb + sb]; i += 1; }
-        block_sums[j * n_sb + sb] = sum;
-        gpu_barrier();
-        if sb == 0 && t.row0 < t.rows {
-            i = 1;
-            while i < n_sb { sum = sum + block_sums[j * n_sb + i]; i += 1; }
-            if add_to_y != 0 { sum = sum + t.y[t.row0 + j]; }
-            t.y[t.row0 + j] = sum;
-        }
+        gemv_rows(&p, &t, p.sb, n_sb, x_lo, x_hi, add_to_y, used);
         round += 1;
     }
 }
 
-// Two versions, because the code for the rarer formats slows down the common ones even when it does not run
+// Several versions, because the code for other formats slows down a matrix even when it does not run
 @kernel
 fn gemv(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
     x: *const f32, x2: *const f32, input: u32, eps: f32, add_to_y: u32, rounds: u32, head_dim: u32,
 ) -> void {
-    gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, head_dim, false);
+    gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, head_dim, USED_Q4_Q6);
 }
 
 @kernel
-fn gemv_all_kinds(
+fn gemv_kquant(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
     x: *const f32, x2: *const f32, input: u32, eps: f32, add_to_y: u32, rounds: u32, head_dim: u32,
 ) -> void {
-    gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, head_dim, true);
+    gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, head_dim, USED_Q4_Q5_Q6 | (1 << W_F32));
+}
+
+@kernel
+fn gemv_q8(
+    w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
+    rows0: u32, rows1: u32, rows2: u32, kinds: u32,
+    x: *const f32, x2: *const f32, input: u32, eps: f32, add_to_y: u32, rounds: u32, head_dim: u32,
+) -> void {
+    gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, head_dim, USED_F32_Q8);
 }
 
 // ==================== Y = X * W^T for a batch of tokens ====================
@@ -353,37 +419,52 @@ fn store_column4(dst: *f32, stride: u64, v: f32x4) -> void {
     dst[stride * 3] = extract(v, 3);
 }
 
-@inline(always)
-fn put(p: *f32, inside: bool, v: f32, add_to_y: u32) -> void {
-    if !inside { return; }
-    if add_to_y != 0 { *p = *p + v; } else { *p = v; }
+// Which rows of x and Y a batch uses: all in order, or those in a list (MoE experts)
+const LIST_NONE: u32 = 0;
+const LIST_X: u32 = 1;
+const LIST_Y: u32 = 2;
+
+struct Batch {
+    x: *const f32,
+    stride: u64,       // outputs per row of Y
+    list: *const u32,
+    first: u64,        // this group computes entries first .. min(first + GEMM_TOKENS, end) - 1
+    end: u64,
+    add_to_y: u32,
 }
 
 @inline(always)
-fn put_row(y: *f32, row: u64, rows: u64, tok: u64, bt: u64, v: f32x8, add_to_y: u32) -> void {
-    if row >= rows { return; }
-    let p: *f32 = ptr_add(y, tok * rows + row);
-    put(ptr_add(p, rows * 0), tok + 0 < bt, extract(v, 0), add_to_y);
-    put(ptr_add(p, rows * 1), tok + 1 < bt, extract(v, 1), add_to_y);
-    put(ptr_add(p, rows * 2), tok + 2 < bt, extract(v, 2), add_to_y);
-    put(ptr_add(p, rows * 3), tok + 3 < bt, extract(v, 3), add_to_y);
-    put(ptr_add(p, rows * 4), tok + 4 < bt, extract(v, 4), add_to_y);
-    put(ptr_add(p, rows * 5), tok + 5 < bt, extract(v, 5), add_to_y);
-    put(ptr_add(p, rows * 6), tok + 6 < bt, extract(v, 6), add_to_y);
-    put(ptr_add(p, rows * 7), tok + 7 < bt, extract(v, 7), add_to_y);
+fn put(y: *f32, b: *const Batch, i: u64, v: f32, use_list: u32) -> void {
+    if i >= b.end { return; }
+    var row: u64 = i;
+    if use_list == LIST_Y { row = cast(b.list[i], u64); }
+    let p: *f32 = ptr_add(y, row * b.stride);
+    if b.add_to_y != 0 { *p = *p + v; } else { *p = v; }
 }
 
 @inline(always)
-fn gemm_group(tg: *const Target, x: *const f32, n_sb: u64, bt: u64, add_to_y: u32, kind: u32) -> void {
+fn put_row(t: *const Target, b: *const Batch, r: u64, i: u64, v: f32x8, use_list: u32) -> void {
+    if t.row0 + r >= t.rows { return; }
+    let y: *f32 = ptr_add(t.y, r);
+    put(y, b, i + 0, extract(v, 0), use_list);
+    put(y, b, i + 1, extract(v, 1), use_list);
+    put(y, b, i + 2, extract(v, 2), use_list);
+    put(y, b, i + 3, extract(v, 3), use_list);
+    put(y, b, i + 4, extract(v, 4), use_list);
+    put(y, b, i + 5, extract(v, 5), use_list);
+    put(y, b, i + 6, extract(v, 6), use_list);
+    put(y, b, i + 7, extract(v, 7), use_list);
+}
+
+@inline(always)
+fn gemm_group(tg: *const Target, b: *const Batch, n_sb: u64, use_list: u32, kind: u32) -> void {
     let sw: *f32 = gpu_shared([f32; 4096]); // [32][GEMM_ROWS]
     let sx: *f32 = gpu_shared([f32; 2048]); // [32][GEMM_TOKENS]
     let w: *const u8 = tg.w;
-    let y: *f32 = tg.y;
     let rows: u64 = tg.rows;
     let row0: u64 = tg.row0;
     let cols: u64 = n_sb * 256;
     let id: u64 = cast(gpu_local_id(0), u64);
-    let tok0: u64 = cast(gpu_group_id(0), u64) * GEMM_TOKENS;
     let r8: u64 = (id / GEMM_GRID) * 8;
     let t8: u64 = (id % GEMM_GRID) * 8;
 
@@ -415,7 +496,7 @@ fn gemm_group(tg: *const Target, x: *const f32, n_sb: u64, bt: u64, add_to_y: u3
                 store_column4(ptr_add(d, 8 * GEMM_ROWS), GEMM_ROWS, quad(v, 8));
                 store_column4(ptr_add(d, 12 * GEMM_ROWS), GEMM_ROWS, quad(v, 12));
             } else {
-                let bits: u32x4 = low_bits(w, block, k >> 1, part, kind) >> splat(u32x4, cast(k & 1, u32) * 4);
+                let bits: u32x4 = low_bits(w, block, k >> 1, part, k & 1, kind);
                 let hi: u32 = high_bits(w, block, k >> 1, part, k & 1, kind);
                 let s: Scale = half_scale(w, rows * n_sb, block, k, part, kind);
                 store_column4(d, GEMM_ROWS, decode4(extract(bits, 0), hi, 0, s, kind));
@@ -429,8 +510,10 @@ fn gemm_group(tg: *const Target, x: *const f32, n_sb: u64, bt: u64, add_to_y: u3
         // Copy the same 32 columns of x, one token at a time
         n = id;
         while n < GEMM_TOKENS {
-            if tok0 + n < bt {
-                let xp: *const f32 = ptr_add(x, (tok0 + n) * cols + k0);
+            if b.first + n < b.end {
+                var x_row: u64 = b.first + n;
+                if use_list == LIST_X { x_row = cast(b.list[x_row], u64); }
+                let xp: *const f32 = ptr_add(b.x, x_row * cols + k0);
                 let d: *f32 = ptr_add(sx, n);
                 store_column8(d, GEMM_TOKENS, load_aligned(f32x8, xp));
                 store_column8(ptr_add(d, 8 * GEMM_TOKENS), GEMM_TOKENS, load_aligned(f32x8, ptr_add(xp, 8)));
@@ -441,7 +524,7 @@ fn gemm_group(tg: *const Target, x: *const f32, n_sb: u64, bt: u64, add_to_y: u3
         }
         gpu_barrier();
 
-        if tok0 + t8 < bt {
+        if b.first + t8 < b.end {
             var i: u64 = 0;
             while i < 32 {
                 let wv: f32x8 = load_aligned(f32x8, ptr_add(sw, i * GEMM_ROWS + r8));
@@ -461,14 +544,14 @@ fn gemm_group(tg: *const Target, x: *const f32, n_sb: u64, bt: u64, add_to_y: u3
         k0 += 32;
     }
 
-    put_row(y, row0 + r8 + 0, rows, tok0 + t8, bt, c0, add_to_y);
-    put_row(y, row0 + r8 + 1, rows, tok0 + t8, bt, c1, add_to_y);
-    put_row(y, row0 + r8 + 2, rows, tok0 + t8, bt, c2, add_to_y);
-    put_row(y, row0 + r8 + 3, rows, tok0 + t8, bt, c3, add_to_y);
-    put_row(y, row0 + r8 + 4, rows, tok0 + t8, bt, c4, add_to_y);
-    put_row(y, row0 + r8 + 5, rows, tok0 + t8, bt, c5, add_to_y);
-    put_row(y, row0 + r8 + 6, rows, tok0 + t8, bt, c6, add_to_y);
-    put_row(y, row0 + r8 + 7, rows, tok0 + t8, bt, c7, add_to_y);
+    put_row(tg, b, r8 + 0, b.first + t8, c0, use_list);
+    put_row(tg, b, r8 + 1, b.first + t8, c1, use_list);
+    put_row(tg, b, r8 + 2, b.first + t8, c2, use_list);
+    put_row(tg, b, r8 + 3, b.first + t8, c3, use_list);
+    put_row(tg, b, r8 + 4, b.first + t8, c4, use_list);
+    put_row(tg, b, r8 + 5, b.first + t8, c5, use_list);
+    put_row(tg, b, r8 + 6, b.first + t8, c6, use_list);
+    put_row(tg, b, r8 + 7, b.first + t8, c7, use_list);
 }
 
 @kernel
@@ -480,11 +563,14 @@ fn gemm(
 ) -> void {
     let t: Target = pick_target(cast(gpu_group_id(1), u64) * GEMM_ROWS, GEMM_ROWS, w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds);
     let sb: u64 = cast(n_sb, u64);
-    let n: u64 = cast(bt, u64);
-    if t.kind == W_Q4 { gemm_group(&t, x, sb, n, add_to_y, W_Q4); }
-    else if t.kind == W_Q5 { gemm_group(&t, x, sb, n, add_to_y, W_Q5); }
-    else if t.kind == W_Q6 { gemm_group(&t, x, sb, n, add_to_y, W_Q6); }
-    else { gemm_group(&t, x, sb, n, add_to_y, W_F32); }
+    let b: Batch = Batch {
+        x: x, stride: t.rows, list: null, first: cast(gpu_group_id(0), u64) * GEMM_TOKENS, end: cast(bt, u64), add_to_y: add_to_y,
+    };
+    if t.kind == W_Q4 { gemm_group(&t, &b, sb, LIST_NONE, W_Q4); }
+    else if t.kind == W_Q5 { gemm_group(&t, &b, sb, LIST_NONE, W_Q5); }
+    else if t.kind == W_Q6 { gemm_group(&t, &b, sb, LIST_NONE, W_Q6); }
+    else if t.kind == W_Q8 { gemm_group(&t, &b, sb, LIST_NONE, W_Q8); }
+    else { gemm_group(&t, &b, sb, LIST_NONE, W_F32); }
 }
 
 // ==================== Norms, RoPE, attention, SwiGLU ====================
@@ -997,4 +1083,237 @@ fn deltanet(
         conv_out[ch_k] = k0; conv_out[qkv_dim + ch_k] = k1; conv_out[qkv_dim * 2 + ch_k] = k2;
     }
     conv_out[ch_v] = v0; conv_out[qkv_dim + ch_v] = v1; conv_out[qkv_dim * 2 + ch_v] = v2;
+}
+
+// ==================== Mixture of experts (Qwen3.6) ====================
+// The experts of a layer are one matrix: rows e * rows .. (e + 1) * rows - 1 belong to expert e.
+
+// One group of 256 per token: writes the k experts with the largest router logits to ids (largest first) and their
+// softmax weights, rescaled to sum up to 1, to weights. The logit after the last expert belongs to the shared expert:
+// its sigmoid scales that expert's `up` values. n_experts <= 256.
+@kernel
+fn moe_route(
+    logits: *const f32, ids: *u32, weights: *f32, shared_up: *f32,
+    n_experts: u32, k: u32, shared_dim: u32,
+) -> void {
+    let all: *f32 = gpu_shared([f32; 256]);
+    let id: u32 = gpu_local_id(0);
+    let tok: u64 = cast(gpu_group_id(0), u64);
+    let lg: *const f32 = ptr_add(logits, tok * cast(n_experts + 1, u64));
+    all[id] = select(id < n_experts, lg[id], -1.0e30);
+    gpu_barrier();
+    let mine: f32 = all[id];
+    var top: f32 = mine;
+    var rank: u32 = 0;
+    var i: u32 = 0;
+    while i < n_experts {
+        let v: f32 = all[i];
+        top = max(top, v);
+        if v > mine || (v == mine && i < id) { rank += 1; }
+        i += 1;
+    }
+    gpu_barrier();
+    let chosen: bool = id < n_experts && rank < k;
+    let e: f32 = exp_f32(mine - top);
+    if chosen { all[rank] = e; }
+    gpu_barrier();
+    var sum: f32 = 0.0;
+    i = 0;
+    while i < k { sum = sum + all[i]; i += 1; }
+    if chosen {
+        let at: u64 = tok * cast(k, u64) + cast(rank, u64);
+        ids[at] = id;
+        weights[at] = e / sum;
+    }
+    let gate: f32 = sigmoid(lg[n_experts]);
+    let up: *f32 = ptr_add(shared_up, tok * cast(shared_dim, u64));
+    i = id;
+    while i < shared_dim { up[i] = up[i] * gate; i += 256; }
+}
+
+// One token: gate[s] = W_gate[ids[s]] * z and up[s] = W_up[ids[s]] * z for its k experts, with z = rmsnorm(x) * norm
+@kernel
+@fastmath
+fn gemv_experts(
+    w_gate: *const u8, w_up: *const u8, gate: *f32, up: *f32, ids: *const u32, x: *const f32, norm: *const f32,
+    rows: u32, n_experts: u32, k: u32, kinds: u32, eps: f32, rounds: u32,
+) -> void {
+    let p: Place = gemv_place();
+    let off: u64 = place_off(&p);
+    var x_lo: f32x16 = load_aligned(f32x16, ptr_add(x, off));
+    var x_hi: f32x16 = load_aligned(f32x16, ptr_add(x, off + 32));
+    let inv: f32x16 = splat(f32x16, gemv_inv_rms(&p, x_lo, x_hi, eps));
+    x_lo = x_lo * inv * load_aligned(f32x16, ptr_add(norm, off));
+    x_hi = x_hi * inv * load_aligned(f32x16, ptr_add(norm, off + 32));
+    let n: u64 = cast(rows, u64);
+    let half: u64 = n * cast(k, u64);
+    var round: u32 = 0;
+    while round < rounds {
+        let at: u64 = cast(gpu_global_id(1) * rounds + round, u64) * GEMV_ROWS;
+        let is_up: bool = at >= half;
+        let out: u64 = select(is_up, at - half, at);
+        var t: Target = Target {
+            w: select(is_up, w_up, w_gate), y: ptr_add(select(is_up, up, gate), out),
+            rows: n * cast(n_experts, u64), row0: n * cast(n_experts, u64),
+            kind: select(is_up, kinds >> 4, kinds & 15),
+        };
+        if out < half { t.row0 = cast(ids[out / n], u64) * n + out % n; }
+        gemv_rows(&p, &t, p.sb, p.n_sb, x_lo, x_hi, 0, USED_Q4_Q5_Q6);
+        round += 1;
+    }
+}
+
+// One token: y += sum over s of weights[s] * W_down[ids[s]] * (silu(gate[s]) * up[s]). The k inputs lie side by side,
+// so each set of rows covers the same rows of all k experts.
+@kernel
+@fastmath
+fn gemv_experts_down(
+    w: *const u8, y: *f32, ids: *const u32, weights: *const f32, gate: *const f32, up: *const f32,
+    rows: u32, n_experts: u32, k: u32, kind: u32, rounds: u32,
+) -> void {
+    let p: Place = gemv_place();
+    let off: u64 = place_off(&p);
+    let n_sb: u64 = p.n_sb / cast(k, u64); // blocks per row of one expert
+    let slot: u64 = p.sb / n_sb;
+    let scale: f32x16 = splat(f32x16, weights[slot]);
+    let x_lo: f32x16 = silu16(load_aligned(f32x16, ptr_add(gate, off))) * load_aligned(f32x16, ptr_add(up, off)) * scale;
+    let x_hi: f32x16 = silu16(load_aligned(f32x16, ptr_add(gate, off + 32))) * load_aligned(f32x16, ptr_add(up, off + 32)) * scale;
+    let n: u64 = cast(rows, u64);
+    let all_rows: u64 = n * cast(n_experts, u64);
+    var round: u32 = 0;
+    while round < rounds {
+        let row: u64 = cast(gpu_global_id(1) * rounds + round, u64) * GEMV_ROWS;
+        let t: Target = Target {
+            w: w, y: ptr_add(y, row), rows: all_rows, kind: kind,
+            row0: select(row < n, cast(ids[slot], u64) * n + row, all_rows),
+        };
+        gemv_rows(&p, &t, p.sb % n_sb, n_sb, x_lo, x_hi, 1, USED_Q4_Q5_Q6);
+        round += 1;
+    }
+}
+
+// Batches: every (token, expert) pair is one entry of a list sorted by expert, and `tiles` cuts the list into pieces of
+// up to GEMM_TOKENS entries of the same expert: (expert, first entry, end). Group (tile, GEMM_ROWS rows of the expert).
+// list_x != 0: entry i reads row list[i] of x and writes row i of y; otherwise it reads row i and writes row list[i].
+@kernel
+@fastmath
+fn gemm_experts(
+    w: *const u8, y: *f32, x: *const f32, tiles: *const u32, list: *const u32,
+    rows: u32, n_experts: u32, kind: u32, n_sb: u32, list_x: u32,
+) -> void {
+    let tile: *const u32 = ptr_add(tiles, cast(gpu_group_id(0), u64) * 3);
+    let n: u64 = cast(rows, u64);
+    let row: u64 = cast(gpu_group_id(1), u64) * GEMM_ROWS;
+    let t: Target = Target {
+        w: w, y: ptr_add(y, row), rows: n * cast(n_experts, u64), row0: cast(tile[0], u64) * n + row, kind: kind,
+    };
+    let b: Batch = Batch { x: x, stride: n, list: list, first: cast(tile[1], u64), end: cast(tile[2], u64), add_to_y: 0 };
+    let sb: u64 = cast(n_sb, u64);
+    if list_x != 0 {
+        if kind == W_Q4 { gemm_group(&t, &b, sb, LIST_X, W_Q4); }
+        else if kind == W_Q5 { gemm_group(&t, &b, sb, LIST_X, W_Q5); }
+        else { gemm_group(&t, &b, sb, LIST_X, W_Q6); }
+    } else {
+        if kind == W_Q4 { gemm_group(&t, &b, sb, LIST_Y, W_Q4); }
+        else if kind == W_Q5 { gemm_group(&t, &b, sb, LIST_Y, W_Q5); }
+        else { gemm_group(&t, &b, sb, LIST_Y, W_Q6); }
+    }
+}
+
+// Batches: x[t] += sum over s of weights[t][s] * y[t][s]. One work-item per 4 of the n values of x
+@kernel
+fn moe_sum(x: *f32, y: *const f32, weights: *const f32, dim: u32, k: u32, n: u32) -> void {
+    let i: u32 = gpu_global_id(0) * 4;
+    if i >= n { return; }
+    let tok: u64 = cast(i / dim, u64);
+    let col: u64 = cast(i % dim, u64);
+    let first: u64 = tok * cast(k, u64);
+    var sum: f32x4 = load_aligned(f32x4, ptr_add(x, cast(i, u64)));
+    var s: u64 = first;
+    while s < first + cast(k, u64) {
+        sum = fma(load_aligned(f32x4, ptr_add(y, s * cast(dim, u64) + col)), splat(f32x4, weights[s]), sum);
+        s += 1;
+    }
+    store_aligned(ptr_add(x, cast(i, u64)), sum);
+}
+
+// ==================== Loading weights ====================
+
+@inline(always)
+fn load_word(p: *const u8) -> u32 { return load_unaligned(u32, cast(p, *const u32)); }
+
+@inline(always)
+fn repack_q5k(src: *const u8, dst: *u32) -> void {
+    var i: u64 = 0;
+    while i < 4 { dst[i] = load_word(ptr_add(src, i * 4)); i += 1; }
+    while i < 36 { dst[i] = load_word(ptr_add(src, i * 4 + 32)); i += 1; }
+    // GGUF: bit k of byte j belongs to weight j of chunk k. Here weight 4i + m of a half chunk goes to bit 8m + i,
+    // or 8m + i + 4 in the odd chunk
+    var h: u64 = 0;
+    while h < 8 {
+        var bits: u32 = 0;
+        i = 0;
+        while i < 4 {
+            let v: u32 = load_word(ptr_add(src, 16 + (h & 1) * 16 + i * 4)) >> cast(h & 6, u32);
+            bits |= ((v & 0x01010101) | ((v & 0x02020202) << 3)) << cast(i, u32);
+            i += 1;
+        }
+        dst[36 + h] = bits;
+        h += 1;
+    }
+}
+
+@inline(always)
+fn repack_q6k(src: *const u8, dst: *u32) -> void {
+    // GGUF: weights 64c.. are the low (c even) or high (c odd) 4 bits of the 64 bytes at 64 * (c / 2)
+    var i: u64 = 0;
+    while i < 32 {
+        let c: u64 = i >> 3;
+        let from: *const u8 = ptr_add(src, (c >> 1) * 64 + (i & 7) * 4);
+        let shift: u32 = cast((c & 1) * 4, u32);
+        dst[i] = ((load_word(from) >> shift) & 0x0F0F0F0F) | (((load_word(ptr_add(from, 32)) >> shift) & 0x0F0F0F0F) << 4);
+        i += 1;
+    }
+    // Upper 2 bits of 4 x 4 weights per u32: weight 4i + m goes to bit 8m + 2i
+    while i < 48 {
+        let c: u64 = (i - 32) >> 2;
+        let half: u64 = i & 3;
+        let shift: u32 = cast((c & 1) * 4 + (half & 1) * 2, u32);
+        var bits: u32 = 0;
+        var j: u64 = 0;
+        while j < 4 {
+            let v: u32 = load_word(ptr_add(src, 128 + (c >> 1) * 32 + (half >> 1) * 16 + j * 4));
+            bits |= ((v >> shift) & 0x03030303) << cast(j * 2, u32);
+            j += 1;
+        }
+        dst[i] = bits;
+        i += 1;
+    }
+    while i < 52 { dst[i] = load_word(ptr_add(src, i * 4)); i += 1; }
+}
+
+// Copies `count` blocks of 256 weights from their GGUF layout to blocks first.. of a matrix of `total` blocks
+@kernel
+fn repack(src: *const u8, dst: *u8, kind: u32, count: u32, first: u32, total: u32) -> void {
+    let n: u64 = cast(gpu_global_id(0), u64);
+    if n >= cast(count, u64) { return; }
+    let block: u64 = cast(first, u64) + n;
+    if kind == W_Q5 {
+        repack_q5k(ptr_add(src, n * 176), cast(ptr_add(dst, block * 176), *u32));
+    } else if kind == W_Q6 {
+        let from: *const u8 = ptr_add(src, n * 210);
+        repack_q6k(from, cast(ptr_add(dst, block * 208), *u32));
+        cast(ptr_add(dst, cast(total, u64) * 208), *u16)[block] = *cast(ptr_add(from, 208), *const u16);
+    } else {
+        // Q8_0: 8 x (f16 scale, 32 weights)
+        var c: u64 = 0;
+        while c < 8 {
+            let from: *const u8 = ptr_add(src, n * 272 + c * 34);
+            let to: *u8 = ptr_add(dst, block * 272);
+            cast(ptr_add(to, 256), *u16)[c] = *cast(from, *const u16);
+            var i: u64 = 0;
+            while i < 8 { cast(ptr_add(to, c * 32), *u32)[i] = load_word(ptr_add(from, 2 + i * 4)); i += 1; }
+            c += 1;
+        }
+    }
 }

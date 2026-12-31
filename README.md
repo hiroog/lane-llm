@@ -20,6 +20,18 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 | **Qwen3.6-35B-A3B** | Hybrid SSM+MoE (256E top-8) | `UD-Q4_K_M` (12T) | 2,618 MB | 46 ms | **82.2 tok/s** | **15.4 tok/s** | 40.6 GB/s |
 | **Qwen4-35B-A3B** | **HC-4 + PLE N-Gram + SSM + MoE** | **`UD-Q4_K_M` (`IQ4_XS`/`IQ4_NL`)** (12T) | **3,152 MB** | **46.3 ms** | **71.9 tok/s** | **13.4 tok/s** | **42.1 GB/s** |
 
+### AVX2 CPUs (no `vdpbf16ps`): Batch Prefill
+
+128-token prefill, built with `.\build.cmd x86-64-v3`, before → after the F32 batch kernel (best of 4 passes, except the single-pass "before" values of Qwen3-4B; plain decode speed is unchanged):
+
+| Model | Ryzen 9 3950X (16T) | Core i7-13700 (`--threads 8`) |
+| :--- | ---: | ---: |
+| **Qwen3-4B** `Q4_K_M` | 12.3 → **112 tok/s** | 7.0 → **115 tok/s** |
+| **Qwen3.5-4B** `Q4_K_M` | 12.9 → **105 tok/s** | **78 tok/s** |
+| **Qwen4-35B-A3B** `UD-Q4_K_M` | 12.0 → **69 tok/s** | **68 tok/s** |
+
+On CPUs with P-cores and E-cores, set `--threads` to the number of P-cores: the default of 12 threads waits for the slower E-cores (i7-13700: 75 vs 106 tok/s).
+
 ### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)
 
 | Model | Method | Workload | Baseline | **Speculative Decode** | **Speedup** | Tokens / Step | Draft Hit | Eff. DDR5 BW |
@@ -38,6 +50,7 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 2. **Zen 5 AVX-512 / BF16 Turbo Kernels**:
    - **Turbo Prefill & Verify (`vdpbf16ps`)**: On-the-fly super-block dequantization into L1-resident BF16 paired with 16/8/5/4/3/2-token `dot_bf16` super-kernels + exact F32 AVX-512 `mat_batch_f16_rows` for F16 Hyper-Connections.
    - **Fine-Grained Row-Parallel MoE Verify (`bt <= 8`)**: Splits every active expert across all threads (32-row chunks for Gate/Up + disjoint columns for Down), eliminating load imbalance on small speculative verify batches!
+   - **AVX2 Batch Kernel**: CPUs without `vdpbf16ps` dequantize to F32 once per 64 tokens and run a 3-row × 4-token FMA kernel. The choice follows `--march` automatically, and batch results match token-by-token results to about 1e-6.
 3. **Dual Speculative Decoding Backends (`v0.7`–`v0.8`)**:
    - **Native MTP (`--mtp [sidecar.gguf]`)**: Auto-loads built-in `blk.40` (Qwen4 `Q5_K` / Qwen3.6 `Q8_0`) or external sidecar GGUF, with on-the-fly 2×-faster `Q4_1_LANE` draft `lm_head` + logit-margin confidence early-stop.
    - **DFlash2 Block-Diffusion (`--dflash <dflash.gguf>`)**: 5-layer dense drafter (`dflash-Qwen4-35B-A3B-Q8_0.gguf`) with target-layer feature tapping (`[20,24,28,32,36]`), <1 ms KV injection, pre/post local dynamic depthwise convolutions, rank-256 predecessor/successor candidate selector lattice walk, and `p_min` early-stop (`--dflash-pmin`).

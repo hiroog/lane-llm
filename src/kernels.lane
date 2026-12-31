@@ -718,6 +718,7 @@ fn matvec_dispatch(
 ) -> void {
     switch mat.kind {
         case WeightKind.BF16: {
+            if !has_bf16_dot() { matvec_fp_rows(mat, x_f32, out, r0, r1); return; }
             matvec_bf16_rows(cast(mat.data, *const bf16), x_bf16, out, mat.cols, r0, r1);
         }
         case WeightKind.Q8_0_LANE: {
@@ -1974,6 +1975,136 @@ fn mat_batch_quant_vdpbf16(
     }
 }
 
+// ==================== F32 Batch GEMM for CPUs without vdpbf16ps (AVX2) ====================
+
+@inline(always)
+fn has_sb256_f32(k: WeightKind) -> bool {
+    return k == WeightKind.GGUF_Q4_K || k == WeightKind.GGUF_Q5_K || k == WeightKind.GGUF_Q6_K
+        || k == WeightKind.GGUF_Q8_0 || k == WeightKind.GGUF_IQ4_XS || k == WeightKind.BF16;
+}
+
+// Dequantizes 3 rows x 256 weights into L1 once and multiplies them with all bt tokens (bt <= 64).
+// 3 rows x 4 tokens = 12 accumulators + 3 weights + 1 input = 16 YMM registers.
+@inline(never)
+@hot
+@fastmath
+fn mat_batch_quant_f32(
+    mat: *const WeightMat,
+    x: *const f32, // [bt, in_dim]
+    out: *f32,     // [bt, out_stride]
+    bt: u64, out_stride: u64, r0: u64, r1: u64,
+) -> void {
+    let in_dim: u64 = mat.cols;
+    let nsb: u64 = in_dim >> 8;
+    let rb: u64 = mat_storage_bytes(mat.kind, 1, in_dim);
+    var w: [f32; 768];      // [3 rows, 256]
+    var acc: [f32; 1536];   // [64 tokens, 3 rows, 8 lanes]
+    let ap: *f32 = &acc[0];
+    let w0: *f32 = &w[0];
+    let w1: *f32 = &w[256];
+    let w2: *f32 = &w[512];
+    let zero: f32x8 = splat(f32x8, 0.0);
+
+    var r: u64 = r0;
+    while r < r1 {
+        let nr: u64 = min(r1 - r, 3);
+        var i: u64 = 0;
+        while i < bt * 3 { store_unaligned(ptr_add(ap, i * 8), zero); i += 1; }
+
+        var sb: u64 = 0;
+        while sb < nsb {
+            i = 0;
+            while i < nr {
+                let row: *const u8 = ptr_add(mat.data, (r + i) * rb);
+                dequant_sb256_to_f32(mat.kind, row, sb, ptr_add(w0, i * 256));
+                i += 1;
+            }
+            let xs: *const f32 = ptr_add(x, sb << 8);
+            var t: u64 = 0;
+            if nr == 3 {
+                while t + 4 <= bt {
+                    let x0: *const f32 = ptr_add(xs, (t + 0) * in_dim);
+                    let x1: *const f32 = ptr_add(xs, (t + 1) * in_dim);
+                    let x2: *const f32 = ptr_add(xs, (t + 2) * in_dim);
+                    let x3: *const f32 = ptr_add(xs, (t + 3) * in_dim);
+                    let a: *f32 = ptr_add(ap, t * 24);
+                    var a00: f32x8 = load_unaligned(f32x8, ptr_add(a, 0));
+                    var a01: f32x8 = load_unaligned(f32x8, ptr_add(a, 8));
+                    var a02: f32x8 = load_unaligned(f32x8, ptr_add(a, 16));
+                    var a10: f32x8 = load_unaligned(f32x8, ptr_add(a, 24));
+                    var a11: f32x8 = load_unaligned(f32x8, ptr_add(a, 32));
+                    var a12: f32x8 = load_unaligned(f32x8, ptr_add(a, 40));
+                    var a20: f32x8 = load_unaligned(f32x8, ptr_add(a, 48));
+                    var a21: f32x8 = load_unaligned(f32x8, ptr_add(a, 56));
+                    var a22: f32x8 = load_unaligned(f32x8, ptr_add(a, 64));
+                    var a30: f32x8 = load_unaligned(f32x8, ptr_add(a, 72));
+                    var a31: f32x8 = load_unaligned(f32x8, ptr_add(a, 80));
+                    var a32: f32x8 = load_unaligned(f32x8, ptr_add(a, 88));
+                    var k: u64 = 0;
+                    while k < 256 {
+                        let v0: f32x8 = load_unaligned(f32x8, ptr_add(w0, k));
+                        let v1: f32x8 = load_unaligned(f32x8, ptr_add(w1, k));
+                        let v2: f32x8 = load_unaligned(f32x8, ptr_add(w2, k));
+                        let y0: f32x8 = load_aligned(f32x8, ptr_add(x0, k));
+                        a00 = fma(v0, y0, a00); a01 = fma(v1, y0, a01); a02 = fma(v2, y0, a02);
+                        let y1: f32x8 = load_aligned(f32x8, ptr_add(x1, k));
+                        a10 = fma(v0, y1, a10); a11 = fma(v1, y1, a11); a12 = fma(v2, y1, a12);
+                        let y2: f32x8 = load_aligned(f32x8, ptr_add(x2, k));
+                        a20 = fma(v0, y2, a20); a21 = fma(v1, y2, a21); a22 = fma(v2, y2, a22);
+                        let y3: f32x8 = load_aligned(f32x8, ptr_add(x3, k));
+                        a30 = fma(v0, y3, a30); a31 = fma(v1, y3, a31); a32 = fma(v2, y3, a32);
+                        k += 8;
+                    }
+                    store_unaligned(ptr_add(a, 0), a00);  store_unaligned(ptr_add(a, 8), a01);  store_unaligned(ptr_add(a, 16), a02);
+                    store_unaligned(ptr_add(a, 24), a10); store_unaligned(ptr_add(a, 32), a11); store_unaligned(ptr_add(a, 40), a12);
+                    store_unaligned(ptr_add(a, 48), a20); store_unaligned(ptr_add(a, 56), a21); store_unaligned(ptr_add(a, 64), a22);
+                    store_unaligned(ptr_add(a, 72), a30); store_unaligned(ptr_add(a, 80), a31); store_unaligned(ptr_add(a, 88), a32);
+                    t += 4;
+                }
+            }
+            // Leftover tokens (bt % 4) and leftover rows, one (token, row) pair at a time
+            while t < bt {
+                let xt: *const f32 = ptr_add(xs, t * in_dim);
+                i = 0;
+                while i < nr {
+                    let wp: *const f32 = ptr_add(w0, i * 256);
+                    let a: *f32 = ptr_add(ap, t * 24 + i * 8);
+                    var b0: f32x8 = load_unaligned(f32x8, a);
+                    var b1: f32x8 = zero; var b2: f32x8 = zero; var b3: f32x8 = zero;
+                    var b4: f32x8 = zero; var b5: f32x8 = zero; var b6: f32x8 = zero; var b7: f32x8 = zero;
+                    var k: u64 = 0;
+                    while k < 256 {
+                        b0 = fma(load_unaligned(f32x8, ptr_add(wp, k + 0)),  load_aligned(f32x8, ptr_add(xt, k + 0)),  b0);
+                        b1 = fma(load_unaligned(f32x8, ptr_add(wp, k + 8)),  load_aligned(f32x8, ptr_add(xt, k + 8)),  b1);
+                        b2 = fma(load_unaligned(f32x8, ptr_add(wp, k + 16)), load_aligned(f32x8, ptr_add(xt, k + 16)), b2);
+                        b3 = fma(load_unaligned(f32x8, ptr_add(wp, k + 24)), load_aligned(f32x8, ptr_add(xt, k + 24)), b3);
+                        b4 = fma(load_unaligned(f32x8, ptr_add(wp, k + 32)), load_aligned(f32x8, ptr_add(xt, k + 32)), b4);
+                        b5 = fma(load_unaligned(f32x8, ptr_add(wp, k + 40)), load_aligned(f32x8, ptr_add(xt, k + 40)), b5);
+                        b6 = fma(load_unaligned(f32x8, ptr_add(wp, k + 48)), load_aligned(f32x8, ptr_add(xt, k + 48)), b6);
+                        b7 = fma(load_unaligned(f32x8, ptr_add(wp, k + 56)), load_aligned(f32x8, ptr_add(xt, k + 56)), b7);
+                        k += 64;
+                    }
+                    store_unaligned(a, ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7)));
+                    i += 1;
+                }
+                t += 1;
+            }
+            sb += 1;
+        }
+
+        var tt: u64 = 0;
+        while tt < bt {
+            i = 0;
+            while i < nr {
+                out[tt * out_stride + r + i] = hsum(load_unaligned(f32x8, ptr_add(ap, tt * 24 + i * 8)));
+                i += 1;
+            }
+            tt += 1;
+        }
+        r += nr;
+    }
+}
+
 // Exact F32 AVX-512 Batch GEMM for F16 weights (reads F16 weights ONCE for 8/5/4/3/2 tokens with ZERO BF16 precision loss!)
 @inline(never)
 @hot
@@ -2115,6 +2246,10 @@ fn mat_batch_dispatch(
     }
     let n_groups: u64 = mat.cols >> 5;
     let is_sb256: bool = ((mat.cols & 255) == 0);
+    if !has_bf16_dot() && is_sb256 && has_sb256_f32(mat.kind) {
+        mat_batch_quant_f32(mat, x_f32, out, bt, out_stride, r0, r1);
+        return;
+    }
     var done: u64 = 0;
     while done < bt {
         let rem: u64 = bt - done;

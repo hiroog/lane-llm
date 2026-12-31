@@ -523,7 +523,38 @@ fn model_quant_worker(raw: *u8, wid: u64) -> void {
     }
 }
 
+fn quant_check_src(m: *const WeightMat, layer: u64, name: *const u8) -> void {
+    if m.kind == WeightKind.F32 || m.kind == WeightKind.F16 || m.kind == WeightKind.BF16 { return; }
+    printf("lane-llm error: --q4/--q8 need F32/F16/BF16 weights, but ");
+    if name != null { printf("blk.%llu.%s", layer, name); } else { printf("the output matrix"); }
+    printf(" is already quantized; run this model without --q4/--q8\n");
+    exit(1);
+}
+
+// Exit with a message unless every matrix `model_quant_worker` converts is one it can read and has room for
+fn model_check_quantizable(mw: *const ModelWeights) -> void {
+    var l: u64 = 0;
+    while l < mw.cfg.n_layers {
+        let lw: *const LayerWeights = &mw.layers[l];
+        // The slab holds plain attention + dense FFN only (gated attention has twice the attn_q rows)
+        if lw.is_ssm || lw.is_moe || mw.cfg.has_gated_attn {
+            printf("lane-llm error: --q4/--q8 do not support models with SSM, gated-attention or MoE layers; run this model without --q4/--q8\n");
+            exit(1);
+        }
+        quant_check_src(&lw.wq, l, "attn_q");
+        quant_check_src(&lw.wk, l, "attn_k");
+        quant_check_src(&lw.wv, l, "attn_v");
+        quant_check_src(&lw.wo, l, "attn_output");
+        quant_check_src(&lw.w_gate, l, "ffn_gate");
+        quant_check_src(&lw.w_up, l, "ffn_up");
+        quant_check_src(&lw.w_down, l, "ffn_down");
+        l += 1;
+    }
+    quant_check_src(&mw.lm_head, 0, null);
+}
+
 fn model_quantize_weights(mw: *ModelWeights, dst_kind: WeightKind, pool: *ThreadPool) -> void {
+    model_check_quantizable(mw);
     let c: *const ModelConfig = &mw.cfg;
     let sz_q: u64    = mat_storage_bytes(dst_kind, c.q_dim, c.dim);
     let sz_kv: u64   = mat_storage_bytes(dst_kind, c.kv_dim, c.dim);

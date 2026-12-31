@@ -22,6 +22,19 @@ Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parame
 
 MoE models (the two 35B-A3B rows) run batches in exact F32; dense models round batch inputs and weights to BF16, which changes logits by about 0.2–0.7%.
 
+### Ryzen AI Max+ 395 (16C/32T Zen 5, 128 GB LPDDR5X, Ubuntu 24.04 — CPU Only)
+
+128-token prefill and decode with `--threads 16`:
+
+| Model | Prefill | Decode | Eff. BW |
+| :--- | ---: | ---: | ---: |
+| **Qwen3-4B** `Q4_K_M` | **380–510 tok/s** | **34–36 tok/s** | 85–91 GB/s |
+| **Qwen4-35B-A3B** `UD-Q4_K_M` | **179 tok/s** | **24.5 tok/s** | 77 GB/s |
+| **Qwen4-35B-A3B** `UD-Q4_K_M` + `--mtp` (Python code, 120 tok) | — | **44 tok/s** | — |
+
+- Set `--threads 16`: the default of 12 threads lowers Qwen4-35B prefill to 160 tok/s, and 32 threads more than halved Qwen3-4B prefill (404 → 163 tok/s).
+- Decode is limited by the links between the CPU dies and memory: the cores of one CCD read about 58 GB/s, both CCDs together about 115 GB/s.
+
 ### AVX2 CPUs (no `vdpbf16ps`)
 
 128-token prefill, built with `.\build.cmd x86-64-v3`, before → after the F32 batch kernel (best of 4 passes, except the single-pass "before" values of Qwen3-4B):
@@ -99,9 +112,16 @@ The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--thre
 
 ### Linux / macOS
 
+Tested on Ubuntu 24.04 with clang 20 (`sudo apt install clang-20`). `lanec` calls `clang`, so make sure a command with that name is on your `PATH`. Zen 5 needs clang 19 or newer.
+
 ```bash
-lanec build src/main.lane --std-dir ../lane/std --march native -o bin/lane-llm
-./bin/lane-llm --gguf ./models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --serve --port 8080
+# Build lanec once with the Python version of the compiler (needs python3)
+mkdir -p bin
+python3 ../lane/bin/lane build ../lane/lanec/main.lane -o bin/lanec
+
+# `native` selects BF16 by itself with lanec from hiroog/lane#8 or later; use `--march znver5` with older ones
+./bin/lanec build src/main.lane --std-dir ../lane/std --march native -o bin/lane-llm
+./bin/lane-llm --gguf ./models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 16 --serve --port 8080   # --threads = physical cores
 ```
 
 ## License

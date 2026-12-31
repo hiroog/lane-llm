@@ -121,6 +121,9 @@ fn stdin_read_utf8_line(out_buf: *u8, max_bytes: u64) -> i64 {
 
 // ==================== Prompt Formatting & Generation Loop ====================
 
+// `out_ids` must hold every token of the turn: one per byte of text at most, plus TURN_MARKUP_MAX.
+const TURN_MARKUP_MAX: u64 = 64;
+
 fn append_user_turn(
     cfg: *const ModelConfig, tok: *const Tokenizer,
     system_prompt: *const u8,
@@ -231,6 +234,7 @@ fn weight_kind_name(k: WeightKind) -> *const u8 {
     return "?";
 }
 
+// Returns false, leaving the conversation as it was, when the prompt does not fit in the context.
 fn run_turn(
     mw: *const ModelWeights, tok: *const Tokenizer, s: *RunState,
     df: *const DFlashModel, ds: *DFlashState,
@@ -239,10 +243,22 @@ fn run_turn(
     user_text: *const u8, enable_think: bool, max_tokens: u64,
     pos_io: *u64, is_first: bool,
     use_mtp: bool, mtp_draft_k: u64, df_pmin: f32,
-) -> void {
+) -> bool {
     let c: *const ModelConfig = &mw.cfg;
-    var prompt_ids: [u32; 2048];
-    let n_prompt: u64 = append_user_turn(c, tok, system_prompt, user_text, enable_think, is_first, &prompt_ids[0], 2048);
+    var cap: u64 = cstr_len(user_text) + TURN_MARKUP_MAX;
+    if system_prompt != null { cap += cstr_len(system_prompt); }
+    let prompt_ids: *u32 = cast(alloc_aligned64(cap * 4), *u32);
+    let n_prompt: u64 = append_user_turn(c, tok, system_prompt, user_text, enable_think, is_first, prompt_ids, cap);
+
+    if n_prompt + 4 >= c.max_seq {
+        // Suggest room for the reply too, rounded up to 1024
+        let want: u64 = (n_prompt + max_tokens + 5 + 1023) / 1024 * 1024;
+        printf("\nlane-llm error: the prompt is %llu tokens, but a context of %llu holds at most %llu. Try --ctx %llu.\n",
+            n_prompt, c.max_seq, select(c.max_seq > 5, c.max_seq - 5, 0), want);
+        fflush(null);
+        free_aligned64(cast(prompt_ids, *u8));
+        return false;
+    }
 
     if *pos_io + n_prompt + 4 >= c.max_seq {
         printf("\n[context full — resetting KV/SSM cache]\n");
@@ -257,20 +273,20 @@ fn run_turn(
     let t_pf0: f64 = time_now_ms();
     if df_on {
         let pos0: u64 = *pos_io;
-        transformer_forward_prefill_dflash(mw, s, pool, nt, &prompt_ids[0], n_prompt, pos0, &df.target_layers[0], df.n_taps, ds.tap_buf, true);
+        transformer_forward_prefill_dflash(mw, s, pool, nt, prompt_ids, n_prompt, pos0, &df.target_layers[0], df.n_taps, ds.tap_buf, true);
         dflash_inject_kv(df, ds, pool, nt, ds.tap_buf, n_prompt, pos0);
     } else if mtp_on {
         let pos0: u64 = *pos_io;
-        transformer_forward_prefill_mtp(mw, s, pool, nt, &prompt_ids[0], n_prompt, pos0, s.mtp_h_prefill, true);
+        transformer_forward_prefill_mtp(mw, s, pool, nt, prompt_ids, n_prompt, pos0, s.mtp_h_prefill, true);
         if pos0 > 0 {
-            mtp_forward_batch(mw, s, pool, nt, &prompt_ids[0], s.mtp_cur_h, 1, pos0 - 1, null, false);
+            mtp_forward_batch(mw, s, pool, nt, prompt_ids, s.mtp_cur_h, 1, pos0 - 1, null, false);
         }
         if n_prompt > 1 {
-            mtp_forward_batch(mw, s, pool, nt, ptr_add(&prompt_ids[0], 1), s.mtp_h_prefill, n_prompt - 1, pos0, null, false);
+            mtp_forward_batch(mw, s, pool, nt, ptr_add(prompt_ids, 1), s.mtp_h_prefill, n_prompt - 1, pos0, null, false);
         }
         mem_copy(cast(s.mtp_cur_h, *u8), cast(ptr_add(s.mtp_h_prefill, (n_prompt - 1) * s.mtp_h_dim), *const u8), s.mtp_h_dim * 4);
     } else {
-        transformer_forward_batch(mw, s, pool, nt, &prompt_ids[0], n_prompt, *pos_io, true);
+        transformer_forward_batch(mw, s, pool, nt, prompt_ids, n_prompt, *pos_io, true);
     }
     let pf_ms: f64 = time_now_ms() - t_pf0;
     *pos_io += n_prompt;
@@ -538,6 +554,8 @@ fn run_turn(
             n_prompt, pf_ms, pf_tps, gen_cnt, dec_ms, dec_tps, ms_tok, bw_gbs);
     }
     fflush(null);
+    free_aligned64(cast(prompt_ids, *u8));
+    return true;
 }
 
 fn print_usage() -> void {
@@ -591,6 +609,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
     var df_pmin: f32 = 0.55;
     var mtp_draft_k: u64 = 4;
     var prompt_explicit: bool = false;
+    var exit_code: i32 = 0;
     var sc: SamplerConfig = sampler_default();
 
     var i: i32 = 1;
@@ -859,8 +878,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
             }
             printf("AI> ");
             fflush(null);
-            run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0, use_mtp, mtp_draft_k, df_pmin);
-            turn += 1;
+            if run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, &line[0], enable_think, max_tokens, &pos, turn == 0, use_mtp, mtp_draft_k, df_pmin) {
+                turn += 1;
+            }
         }
     } else {
         printf("Prompt: ");
@@ -869,7 +889,9 @@ fn main(argc: i32, argv: **u8) -> i32 {
         printf("\n---\n");
         fflush(null);
         var pos: u64 = 0;
-        run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true, use_mtp, mtp_draft_k, df_pmin);
+        if !run_turn(&mw, &tok, &state, &df, &df_state, &pool, nt, &sc, system_prompt, prompt, enable_think, max_tokens, &pos, true, use_mtp, mtp_draft_k, df_pmin) {
+            exit_code = 1;
+        }
     }
 
     if prompt_buf != null { free_bytes(prompt_buf); }
@@ -879,5 +901,5 @@ fn main(argc: i32, argv: **u8) -> i32 {
     run_state_free(&state);
     tok_free(&tok);
     model_weights_free(&mw);
-    return 0;
+    return exit_code;
 }

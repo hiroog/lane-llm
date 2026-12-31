@@ -602,7 +602,7 @@ fn build_web_ui_html(model_name: *const u8, accel_label: *const u8) -> ByteBuf {
     bytebuf_append_cstr(&h, "document.getElementById('f').onsubmit=async e=>{e.preventDefault();const q=inp.value.trim();if(!q||sendBtn.disabled)return;inp.value='';msgs.push({role:'user',content:q});const u=document.createElement('div');u.className='msg user';u.textContent=q;chat.appendChild(u);const a=document.createElement('div');a.className='msg assistant';const bodyEl=document.createElement('div');const metaEl=document.createElement('div');metaEl.className='meta';a.appendChild(bodyEl);a.appendChild(metaEl);chat.appendChild(a);chat.scrollTop=chat.scrollHeight;sendBtn.disabled=true;ctrl=new AbortController();const t0=performance.now();let firstT=0,full='',toks=0;");
     bytebuf_append_cstr(&h, "try{const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctrl.signal,body:JSON.stringify({model:'");
     bytebuf_append_cstr(&h, model_name);
-    bytebuf_append_cstr(&h, "',messages:msgs,stream:true,temperature:parseFloat(document.getElementById('temp').value),max_tokens:parseInt(document.getElementById('maxtok').value),enable_thinking:document.getElementById('think').checked})});const rd=r.body.getReader(),dec=new TextDecoder();let buf='';");
+    bytebuf_append_cstr(&h, "',messages:msgs,stream:true,temperature:parseFloat(document.getElementById('temp').value),max_tokens:parseInt(document.getElementById('maxtok').value),enable_thinking:document.getElementById('think').checked})});if(!r.ok){msgs.pop();const ej=await r.json();throw new Error(ej.error.message);}const rd=r.body.getReader(),dec=new TextDecoder();let buf='';");
     bytebuf_append_cstr(&h, "while(true){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const line=buf.slice(0,idx).trim();buf=buf.slice(idx+2);if(!line.startsWith('data:'))continue;const d=line.slice(5).trim();if(d==='[DONE]')break;const j=JSON.parse(d);const c=j.choices?.[0]?.delta?.content;if(c){if(!firstT)firstT=performance.now();full+=c;toks++;bodyEl.innerHTML=fmt(full);const dt=(performance.now()-firstT)/1000;metaEl.textContent=`TTFT ${(firstT-t0).toFixed(0)} ms | ${toks} chunks`+(dt>0.05?` (${(toks/dt).toFixed(1)} tok/s)`:'');chat.scrollTop=chat.scrollHeight;}}}}");
     bytebuf_append_cstr(&h, "catch(err){if(err.name!=='AbortError')bodyEl.textContent+='\\n[Error: '+err+']';}finally{if(full)msgs.push({role:'assistant',content:full});sendBtn.disabled=false;inp.focus();}};</script></body></html>");
     return h;
@@ -651,12 +651,31 @@ fn server_handle_chat_completions(
     if ok { enable_think = req_th; }
 
     // 2. Tokenize OpenAI messages -> ChatML prompt_ids
-    let prompt_ids: *u32 = cast(alloc_aligned64(c.max_seq * 4), *u32);
-    let n_prompt: u64 = parse_openai_messages_to_tokens(body, blen, c, tok, enable_think, prompt_ids, c.max_seq - 4);
+    // Sized by the body, not the context, so that nothing is cut: a token takes at least one byte of
+    // text, and a message's JSON is longer than its ChatML markup. The 64 covers the assistant header.
+    let ids_cap: u64 = blen + 64;
+    let prompt_ids: *u32 = cast(alloc_aligned64(ids_cap * 4), *u32);
+    let n_prompt: u64 = parse_openai_messages_to_tokens(body, blen, c, tok, enable_think, prompt_ids, ids_cap);
     if n_prompt == 0 {
         free_aligned64(cast(prompt_ids, *u8));
         let err_body: *const u8 = "{\"error\":{\"message\":\"Missing or empty messages array\",\"type\":\"invalid_request_error\"}}";
         http_send_simple(client, "400 Bad Request", "application/json", err_body, cstr_len(err_body));
+        return;
+    }
+    if n_prompt + 4 >= c.max_seq {
+        free_aligned64(cast(prompt_ids, *u8));
+        var eb: ByteBuf = bytebuf_create(320);
+        bytebuf_append_cstr(&eb, "{\"error\":{\"message\":\"The prompt is ");
+        bytebuf_append_u64(&eb, n_prompt);
+        bytebuf_append_cstr(&eb, " tokens, but a context of ");
+        bytebuf_append_u64(&eb, c.max_seq);
+        bytebuf_append_cstr(&eb, " holds at most ");
+        bytebuf_append_u64(&eb, select(c.max_seq > 5, c.max_seq - 5, 0));
+        bytebuf_append_cstr(&eb, ". Shorten the messages or restart the server with a larger --ctx.\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}");
+        http_send_simple(client, "400 Bad Request", "application/json", eb.data, eb.len);
+        bytebuf_destroy(&eb);
+        printf("[POST /v1/chat/completions #%llu] 400 | prompt=%llu exceeds the context of %llu\n", req_id, n_prompt, c.max_seq);
+        fflush(null);
         return;
     }
 
@@ -665,7 +684,7 @@ fn server_handle_chat_completions(
     let lim_p: u64 = min(cache.len, n_prompt);
     while lcp < lim_p && cache.ids[lcp] == prompt_ids[lcp] { lcp += 1; }
 
-    let can_reuse: bool = (cache.len > 0 && lcp == cache.len && cache.len < n_prompt && n_prompt + 4 < c.max_seq);
+    let can_reuse: bool = (cache.len > 0 && lcp == cache.len && cache.len < n_prompt);
     var pos: u64 = 0;
     var pf_start: u64 = 0;
     if can_reuse {

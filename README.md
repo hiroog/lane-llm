@@ -6,7 +6,7 @@
 
 **100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](https://github.com/hiroog/lane) compiler in **3.8 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU**, and dense Qwen3 models **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU**, and dense Qwen3 and Qwen3.5 models **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -68,12 +68,20 @@ The kernels are written in Lane too; no CUDA SDK is needed, only the NVIDIA driv
 | **Qwen3-4B** | RTX 4060 Ti 16 GB | **927 tok/s** | **1,286 tok/s** | **86 tok/s** | 72 tok/s |
 | **Qwen3-8B** | RTX 5060 Ti 16 GB | **595 tok/s** | — | **63 tok/s** | — |
 | **Qwen3-8B** | RTX 4060 Ti 16 GB | **605 tok/s** | — | **49 tok/s** | — |
+| **Qwen3.5-0.8B** | RTX 5060 Ti 16 GB | **3,700 tok/s** | — | **345 tok/s** | — |
+| **Qwen3.5-0.8B** | RTX 4060 Ti 16 GB | **4,100 tok/s** | — | **300 tok/s** | — |
+| **Qwen3.5-2B** | RTX 5060 Ti 16 GB | **2,240 tok/s** | — | **198 tok/s** | — |
+| **Qwen3.5-2B** | RTX 4060 Ti 16 GB | **2,400 tok/s** | — | **158 tok/s** | — |
+| **Qwen3.5-4B** | RTX 5060 Ti 16 GB | **987 tok/s** | — | **104 tok/s** | — |
+| **Qwen3.5-4B** | RTX 4060 Ti 16 GB | **930 tok/s** | — | **79 tok/s** | — |
+| **Qwen3.5-9B** | RTX 5060 Ti 16 GB | **620 tok/s** | — | **60 tok/s** | — |
+| **Qwen3.5-9B** | RTX 4060 Ti 16 GB | **570 tok/s** | — | **45 tok/s** | — |
 
 For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 tok/s prefill and 23 tok/s decode.
 
-- Supported: dense Qwen3 models with `Q4_K` / `Q6_K` weights (`Q4_K_M` GGUFs) that fit into GPU memory. Not yet: Qwen3.5 / 3.6 / Qwen4 (SSM and MoE layers), `--mtp`, `--dflash`.
+- Supported: dense Qwen3 and Qwen3.5 models with `Q4_K` / `Q5_K` / `Q6_K` weights (`Q4_K_M` GGUFs) that fit into GPU memory. Not yet: Qwen3.6 / Qwen4 (MoE layers), `--mtp`, `--dflash`.
 - All math is F32. Over the whole vocabulary, logits differ from the F32 CPU engine by less than 0.0001 (`tests/gpu_check.lane`).
-- Qwen3-4B uses about 3.2 GB of GPU memory with the default context; every 1,000 tokens of `--ctx` add about 0.3 GB.
+- Qwen3-4B uses about 3.2 GB of GPU memory with the default context; every 1,000 tokens of `--ctx` add about 0.3 GB. Qwen3.5-4B uses 3.0 GB and only 0.07 GB more per 1,000 tokens, because three out of four layers keep a state of fixed size.
 
 ### Speculative Decoding (`--mtp` vs `--dflash`, 12T, Fine-Grained MoE Verify)
 
@@ -120,7 +128,7 @@ For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 t
 # Use `.\build.cmd x86-64-v3` for AVX2 CPUs (e.g. Zen 2 / Zen 3 / Intel Haswell+)
 .\build.cmd
 
-# Dense Qwen3 models on an NVIDIA GPU
+# Dense Qwen3 and Qwen3.5 models on an NVIDIA GPU
 .\bin\lane-llm.exe --gguf .\models\Qwen3-4B-Q4_K_M.gguf --gpu --chat
 
 # Launch OpenAI-compatible API Server + Built-in Web Chat UI with Qwen4-35B-A3B + MTP!

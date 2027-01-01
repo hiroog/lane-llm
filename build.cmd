@@ -9,4 +9,6 @@ if %ERRORLEVEL% NEQ 0 (
     echo Built bin\lane-llm.exe, but not the kernels for --gpu: that needs lanec from hiroog/lane#10 or later.
     exit /b 0
 )
-echo Built bin\lane-llm.exe and bin\lane-llm-gpu.ptx cleanly!
+bin\lanec.exe build src\gpu_kernels.lane --std-dir ..\lane\std --target amdgcn-amd-amdhsa -o bin\lane-llm-gpu.ll
+if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
+echo Built bin\lane-llm.exe and the GPU kernels (lane-llm-gpu.ptx for NVIDIA, lane-llm-gpu.ll for AMD) cleanly!

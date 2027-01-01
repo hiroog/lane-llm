@@ -1,4 +1,4 @@
-// src/gpu_model.lane — Runs Qwen3, Qwen3.5, Qwen3.6 MoE and Qwen4 models on an NVIDIA GPU (kernels: gpu_kernels.lane)
+// src/gpu_model.lane — Runs Qwen3, Qwen3.5, Qwen3.6 MoE and Qwen4 models on an NVIDIA or AMD GPU (kernels: gpu_kernels.lane)
 // The CPU decodes the token embeddings and samples from the logits; everything in between runs on the GPU.
 // Exception: the experts of a MoE model may be larger than the GPU memory. The layers whose experts do not fit run their
 // feed-forward part on the CPU, or, for long prompts, on the GPU after copying the experts there.
@@ -299,7 +299,7 @@ fn expert_bytes(l: *const LayerWeights, n_experts: u64) -> u64 {
 }
 
 fn gpu_free_bytes(m: *GpuModel) -> u64 {
-    let f: *u8 = std_gpu_symbol(m.g.lib, "cuMemGetInfo_v2");
+    let f: *u8 = std_gpu_symbol(m.g.lib, select(m.g.is_amd, "hipMemGetInfo", "cuMemGetInfo_v2"));
     var free: u64 = 0;
     var total: u64 = 0;
     if f != null {
@@ -395,13 +395,14 @@ fn gpu_exe_path(buf: *u8, size: u64) -> u64 {
     return select(n > 0, cast(n, u64), 0);
 }
 
-fn gpu_ptx_path() -> ByteBuf {
+// The kernels are next to the executable
+fn gpu_kernels_path(is_amd: bool) -> ByteBuf {
     var path: ByteBuf = bytebuf_create(1100);
     var exe: [u8; 1024];
     var n: u64 = gpu_exe_path(&exe[0], 1024);
     while n > 0 && exe[n - 1] != '/' && exe[n - 1] != '\\' { n -= 1; }
     bytebuf_append(&path, &exe[0], n);
-    bytebuf_append_cstr(&path, "lane-llm-gpu.ptx"); // next to the executable
+    bytebuf_append_cstr(&path, select(is_amd, "lane-llm-gpu.ll", "lane-llm-gpu.ptx"));
     bytebuf_push(&path, '\0');
     return path;
 }
@@ -448,10 +449,16 @@ fn gpu_model_create(mw: *const ModelWeights, cos_tab: *const f32, sin_tab: *cons
     }
     let m: *GpuModel = cast(alloc_aligned64(sizeof(GpuModel)), *GpuModel);
     mem_zero(cast(m, *u8), sizeof(GpuModel));
-    if !gpu_open(&m.g, 0) { gpu_model_fail(m, "startup"); }
+    if !gpu_open(&m.g, 0) {
+        let nvidia_error: *const u8 = gpu_error_name(&m.g);
+        if !gpu_open_amd(&m.g, 0) {
+            printf("lane-llm error: no GPU for --gpu (NVIDIA: %s, AMD: %s)\n", nvidia_error, gpu_error_name(&m.g));
+            exit(1);
+        }
+    }
 
-    var path: ByteBuf = gpu_ptx_path();
-    let module: *u8 = gpu_load_ptx_file(&m.g, path.data);
+    var path: ByteBuf = gpu_kernels_path(m.g.is_amd);
+    let module: *u8 = gpu_load_file(&m.g, path.data);
     if module == null {
         printf("lane-llm error: cannot load GPU kernels from '%s'\n", path.data);
         gpu_model_fail(m, "kernel loading");

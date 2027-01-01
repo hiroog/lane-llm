@@ -6,7 +6,7 @@
 
 **100% Pure-Lane High-Performance Local LLM Inference Engine & OpenAI-Compatible API Server** — zero Python runtime, zero C++, zero external ML or HTTP dependencies, compiled directly to a single native AVX-512 / Zen 5 executable by the standalone self-hosted [`lanec`](https://github.com/hiroog/lane) compiler in **3.8 seconds**.
 
-Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU** and **on NVIDIA GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
+Runs the full Qwen family — from **Qwen3-0.6B** all the way up to **35B-parameter Sparse MoE Qwen3.6-35B-A3B** and **32.8 GB multi-shard Qwen4-35B-A3B (`qwen4exp`)** — **on the CPU** and **on NVIDIA and AMD GPUs (`--gpu`)**, with **Native MTP (`blk.40`) + DFlash2 Block-Diffusion Speculative Decoding** (**23.4–25.8 tok/s** on 35B models, equivalent to **73.8 GB/s** DDR5!) AND a built-in **OpenAI-Compatible HTTP/SSE Server + Dark-Mode Web Chat UI (`--serve`)**!
 
 ## Benchmarks (Ryzen 7 9700X 8C/16T Zen 5, 128 GB DDR5 — CPU Only)
 
@@ -77,9 +77,11 @@ The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--thre
 - The kernels need the DotProd and I8MM instructions (ARMv8.6: Apple M2 or later, AWS Graviton3 or later). On older CPUs such as the Apple M1 or the Raspberry Pi 5 the program stops with an illegal instruction.
 - Not tested: macOS itself.
 
-### NVIDIA GPUs (`--gpu`)
+### GPUs (`--gpu`)
 
-The kernels are written in Lane too; no CUDA SDK is needed, only the NVIDIA driver.
+The kernels are written in Lane too, and NVIDIA and AMD GPUs run the same source. No SDK is needed, only the driver (on Linux, AMD GPUs also need the ROCm runtime).
+
+#### NVIDIA
 
 | Model (`Q4_K_M`) | GPU | 128-tok Prefill | 512-tok Prefill | 128-tok Decode | Decode at 2,048 tokens |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -113,7 +115,23 @@ For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 t
 - Set `--threads` to the number of physical (performance) cores: with the default of 12 the two PCs decode at 52 and 33 tok/s (Qwen4, short question: 36 and 27).
 - The Qwen4 decode speeds in the table come from `--bench`; it answers a short question at 39 and 30 tok/s.
 
-Notes:
+#### AMD
+
+| Model (`Q4_K_M`) | GPU | 128-tok Prefill | 540-tok Prefill | 2,200-tok Prefill | 128-tok Decode | Decode, CPU only |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3-4B** | Radeon AI PRO R9700 32 GB | **1,300 tok/s** | **1,540 tok/s** | **1,580 tok/s** | **169 tok/s** | 19 tok/s (Ryzen 7 9700X) |
+| **Qwen3-4B** | Radeon 8060S (Ryzen AI Max+ 395) | **830 tok/s** | **820 tok/s** | **620 tok/s** | **71 tok/s** | 36 tok/s |
+| **Qwen3.5-0.8B** | Radeon 8060S (Ryzen AI Max+ 395) | **3,070 tok/s** | — | — | **262 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon AI PRO R9700 32 GB | **500 tok/s** | **1,130 tok/s** | **1,280 tok/s** | **94 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon 8060S (Ryzen AI Max+ 395) | **310 tok/s** | **440 tok/s** | **570 tok/s** | **45 tok/s** | 26 tok/s |
+
+- Both GPUs hold Qwen4-35B completely: it takes 23.8 GB, without the n-gram embedding table. The Radeon 8060S is built into the CPU and uses the main memory (128 GB in this PC).
+- The speeds come from `--bench`, the longer prompts from single questions. The kernels are the ones tuned for NVIDIA; nothing is tuned for AMD yet.
+- Checked with `tests/gpu_check.lane`: the logits differ from the CPU engine by less than 0.0001.
+- Linux setup: install `hip-runtime-amd` from AMD's apt repository (tested with ROCm 7.2.4) and add your user to the `render` group.
+- Not tested: other AMD GPUs, and Qwen3.6 on AMD.
+
+#### Notes
 
 - Supported: Qwen3, Qwen3.5, Qwen3.6 and Qwen4 models with `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` weights (`Q4_K_M` GGUFs). Dense models must fit into GPU memory. Not yet: `--mtp`, `--dflash`.
 - All math is F32. Over the whole vocabulary, logits differ from the F32 CPU engine by less than 0.0001 (`tests/gpu_check.lane`). With Qwen3.6, rounding can also decide between two experts with almost the same router score: that happened in 5 of 93,824 choices, always with scores less than 0.00001 apart. From then on the logits differ by 0.01 to 1.
@@ -165,7 +183,7 @@ Notes:
 # Use `.\build.cmd x86-64-v3` for AVX2 CPUs (e.g. Zen 2 / Zen 3 / Intel Haswell+)
 .\build.cmd
 
-# On an NVIDIA GPU
+# On an NVIDIA or AMD GPU
 .\bin\lane-llm.exe --gguf .\models\Qwen3-4B-Q4_K_M.gguf --gpu --chat
 
 # Launch OpenAI-compatible API Server + Built-in Web Chat UI with Qwen4-35B-A3B + MTP!
@@ -192,8 +210,9 @@ python3 ../lane/bin/lane build ../lane/lanec/main.lane -o bin/lanec
 ./bin/lanec build src/main.lane --std-dir ../lane/std --march native -o bin/lane-llm
 ./bin/lane-llm --gguf ./models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 16 --serve --port 8080   # --threads = physical cores
 
-# Optional: kernels for --gpu (NVIDIA), kept next to the executable
+# Optional: kernels for --gpu, kept next to the executable. The first is for NVIDIA, the second for AMD
 ./bin/lanec build src/gpu_kernels.lane --std-dir ../lane/std --target nvptx64-nvidia-cuda -o bin/lane-llm-gpu.ptx
+./bin/lanec build src/gpu_kernels.lane --std-dir ../lane/std --target amdgcn-amd-amdhsa -o bin/lane-llm-gpu.ll
 ```
 
 ## License

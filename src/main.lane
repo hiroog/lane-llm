@@ -864,7 +864,7 @@ fn main(argc: i32, argv: **u8) -> i32 {
             dec_ms, 128.0 / (dec_ms * 1e-3), dec_ms / 128.0, bw);
     } else if serve_mode {
         let mname: *const u8 = select(gguf_path != null, model_basename(gguf_path), model_basename(model_dir));
-        let accel: *const u8 = select(df.enabled, "DFlash2 Speculative", select(use_mtp, "MTP Speculative", select(use_gpu, "NVIDIA GPU", "AVX-512 CPU")));
+        let accel: *const u8 = select(df.enabled, "DFlash2 Speculative", select(use_mtp, "MTP Speculative", select(use_gpu, "GPU", "AVX-512 CPU")));
         run_http_server(
             &mw, &tok, &state, &df, &df_state,
             &pool, nt, mname, accel, serve_port, serve_bind_all,

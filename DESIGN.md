@@ -11,8 +11,8 @@ lane-llm/
     quant.lane         # Cache-aligned Q8_0 (1.06 B/w) + Asymmetric Q4_1 (0.625 B/w) + GGUF Q4_0/Q8_0 kernels
     kernels.lane       # AVX-512/AVX2 Batch Prefill GEMM (dot_bf16) + Multi-Precision Decode GEMV + SpinBarrier
     transformer.lane   # Dynamic Transformer execution engine (RMSNorm, QK-Norm, RoPE, GQA, SwiGLU, KV cache)
-    gpu_model.lane     # NVIDIA GPU engine for dense Qwen3 (--gpu): uploads the weights and starts the kernels
-    gpu_kernels.lane   # The kernels themselves, built separately into bin/lane-llm-gpu.ptx
+    gpu_model.lane     # NVIDIA / AMD GPU engine (--gpu): uploads the weights and starts the kernels
+    gpu_kernels.lane   # The kernels themselves, built separately into bin/lane-llm-gpu.ptx (NVIDIA) and .ll (AMD)
     sampler.lane       # Greedy / Temperature / Top-K / Top-P / Repetition Penalty sampler
     main.lane          # CLI: single-shot, --chat (UTF-8 ReadConsoleW multi-turn!), --bench, --gguf/--model
   tests/
@@ -39,7 +39,8 @@ lane-llm/
      - `GGUF_Q4_0` & `GGUF_Q8_0` (standard llama.cpp block layout directly mmapped with zero conversion!)
 4. **Windows Native UTF-8 Interactive Chat**:
    - Uses Win32 `ReadConsoleW` + `WideCharToMultiByte(CP_UTF8)` on Windows (and `fgets` on POSIX) so users can type Japanese directly in PowerShell with zero CP932 mojibake, keeping the live KV cache across turns!
-5. **NVIDIA GPU Engine (`--gpu`)**:
+5. **GPU Engine (`--gpu`)**:
+   - NVIDIA and AMD share all code: `--gpu` takes the first NVIDIA GPU, or else the first AMD GPU, and loads the kernel file for it. The AMD driver compiles the kernels at every start (about 1 second).
    - `transformer_forward_batch` hands over to `gpu_model_forward` when `RunState.gpu` is set, so the CLI, chat and server need no GPU code of their own. The CPU only looks up embeddings and samples.
    - One token (`gemv`): each work-item keeps 32 inputs in registers and reads the matching weights of 16 rows, so neighbouring work-items read neighbouring bytes. The largest matrix reaches about 400 of the RTX 5060 Ti's 448 GB/s.
    - Every kernel start costs several microseconds, so one layer uses only 6 starts per token: Q/K/V share one, gate/up share one, and RMSNorm, SwiGLU and the end of the softmax run on the input side of the next `gemv`.

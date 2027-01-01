@@ -1,4 +1,5 @@
-// src/gpu_kernels.lane — NVIDIA GPU kernels for Qwen3, Qwen3.5, Qwen3.6 MoE and Qwen4 (built separately into bin/lane-llm-gpu.ptx)
+// src/gpu_kernels.lane — GPU kernels for Qwen3, Qwen3.5, Qwen3.6 MoE and Qwen4, built separately into
+// bin/lane-llm-gpu.ptx (NVIDIA) and bin/lane-llm-gpu.ll (AMD)
 // Started by gpu_model.lane, which also checks the shape limits these kernels rely on. Group sizes were tuned on an RTX 5060 Ti.
 
 const GEMM_ROWS: u64 = 128;    // each gemm group computes GEMM_ROWS outputs ...

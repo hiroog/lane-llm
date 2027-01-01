@@ -58,6 +58,19 @@ MoE models (the two 35B-A3B rows) run batches in exact F32; dense models round b
 
 The i7-13700 (P-cores + E-cores) decoded Qwen3-4B at about 16 tok/s with `--threads 8` before this change; its results vary by about 10–30% between runs.
 
+### ARM64 (Mac mini M4 Pro, Ubuntu 24.04 in a UTM virtual machine with 8 cores — CPU Only)
+
+128-token prefill and decode with `--threads 8`, before → after the integer kernels:
+
+| Model (`Q4_K_M`) | Prefill | Decode |
+| :--- | ---: | ---: |
+| **Qwen3-4B** | 61–73 → **95–111 tok/s** | 17–19 → **42–49 tok/s** |
+| **Qwen3.5-0.8B** | ~400 → **550–590 tok/s** | ~81 → **187–198 tok/s** |
+
+- Built with clang 23. The clang 18 of Ubuntu 24.04 gives the same prefill speed, but about 11% less decode speed.
+- The kernels need the DotProd and I8MM instructions (ARMv8.6: Apple M2 or later, AWS Graviton3 or later). On older CPUs such as the Apple M1 or the Raspberry Pi 5 the program stops with an illegal instruction.
+- Not tested: macOS itself, and the 35B models on an ARM CPU (the virtual machine was too small for them).
+
 ### NVIDIA GPUs (`--gpu`)
 
 The kernels are written in Lane too; no CUDA SDK is needed, only the NVIDIA driver.
@@ -122,6 +135,7 @@ Notes:
    - **Work Claiming**: Matrix phases are cut into 4 slices per thread that threads claim as they become free, so a slow core no longer holds up every barrier.
    - **Fine-Grained Row-Parallel MoE Verify (`bt <= 8`)**: Splits every active expert across all threads (32-row chunks for Gate/Up + disjoint columns for Down), eliminating load imbalance on small speculative verify batches!
    - **AVX2 Batch Kernel**: CPUs without `vdpbf16ps` dequantize to F32 once per 64 tokens and run a 3-row × 4-token FMA kernel. The choice follows `--march` automatically, and batch results match token-by-token results to about 1e-6.
+   - **ARM64 Integer Kernels (`src/int_kernels.lane`)**: `Q4_K` / `Q5_K` / `Q6_K` weights are multiplied as 8-bit integers with `sdot` and `smmla`, without widening them to F32. The input is rounded to 16 bits per 256 values and split into two bytes, so a product differs from F32 by only about 0.01% (`tests/int_check.lane`); 8-bit inputs would be faster, but differ by about 2%.
 3. **Dual Speculative Decoding Backends (`v0.7`–`v0.8`)**:
    - **Native MTP (`--mtp [sidecar.gguf]`)**: Auto-loads built-in `blk.40` (Qwen4 `Q5_K` / Qwen3.6 `Q8_0`) or external sidecar GGUF, with on-the-fly 2×-faster `Q4_1_LANE` draft `lm_head` + logit-margin confidence early-stop.
    - **DFlash2 Block-Diffusion (`--dflash <dflash.gguf>`)**: 5-layer dense drafter (`dflash-Qwen4-35B-A3B-Q8_0.gguf`) with target-layer feature tapping (`[20,24,28,32,36]`), <1 ms KV injection, pre/post local dynamic depthwise convolutions, rank-256 predecessor/successor candidate selector lattice walk, and `p_min` early-stop (`--dflash-pmin`).
@@ -161,7 +175,7 @@ Notes:
 
 ### Linux / macOS
 
-Tested on Ubuntu 24.04 with clang 20 (`sudo apt install clang-20`). `lanec` calls `clang`, so make sure a command with that name is on your `PATH`. Zen 5 needs clang 19 or newer.
+Tested on Ubuntu 24.04 with clang 20 (`sudo apt install clang-20`). `lanec` calls `clang`, so make sure a command with that name is on your `PATH`. Zen 5 needs clang 19 or newer. On ARM64, clang 18 is enough, but `lanec` must come from hiroog/lane#12 or later.
 
 ```bash
 # Build lanec once with the Python version of the compiler (needs python3)

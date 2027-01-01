@@ -3,6 +3,7 @@
 import "std/mem.lane";
 import "config.lane";
 import "quant.lane";
+import "int_kernels.lane";
 
 // ==================== Single-Token Multi-Row GEMV Kernels ====================
 
@@ -918,6 +919,7 @@ fn matvec_dispatch(
     x_f32: *const f32, x_bf16: *const bf16, x_sum: *const f32,
     out: *f32, r0: u64, r1: u64,
 ) -> void {
+    if has_int_kernel(mat.kind, mat.cols) { int_matvec(mat, x_f32, out, r0, r1); return; }
     if seq_supported(mat.kind, mat.cols) { matvec_seq(mat, x_f32, x_sum, out, r0, r1); return; }
     switch mat.kind {
         case WeightKind.BF16: {
@@ -2982,6 +2984,7 @@ fn mat_batch_dispatch(
         matvec_dispatch(mat, x_f32, x_bf16, x_sum, out, r0, r1);
         return;
     }
+    if has_int_kernel(mat.kind, mat.cols) { int_mat_batch(mat, x_f32, out, bt, out_stride, r0, r1); return; }
     let n_groups: u64 = mat.cols >> 5;
     let is_sb256: bool = ((mat.cols & 255) == 0);
     if is_sb256 && has_sb256_f32(mat.kind) {

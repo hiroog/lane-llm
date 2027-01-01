@@ -1,9 +1,11 @@
-// src/int_kernels.lane — Q4_K / Q5_K / Q6_K kernels for ARM64 with integer dot products (sdot, smmla; ARMv8.6)
-// NEON registers hold only four F32 values, so widening every 4..6-bit weight to F32 costs more than the products do.
-// Here x is rounded to 16 bits, with one scale per 256 values, and split into two signed bytes:
-//   x[i] ~ scale * (256 * hi[i] + lo[i])
-// Both halves are multiplied with the weights as 8-bit integers. All sums are exact 32-bit integers, so rounding x is the
-// only loss: about 1e-4 of the result, where the usual 8-bit inputs lose about 2e-2.
+// src/int_kernels.lane — Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_XS kernels for ARM64 with integer dot products (sdot, smmla; ARMv8.6)
+// NEON registers hold only four F32 values, so widening every 4..8-bit weight to F32 costs more than the products do.
+// Here x is rounded to integers, with one scale per 256 values, and split into signed bytes:
+//   x[i] ~ scale * (256 * hi[i] + lo[i])                   16 bits; products differ from F32 by about 1e-4
+//   x[i] ~ scale * (65536 * top[i] + 256 * hi[i] + lo[i])  23 bits; about as exact as F32 itself
+// Each byte is multiplied with the weights as 8-bit integers. All sums are exact 32-bit integers, so rounding x is the only
+// loss. (The usual 8-bit inputs lose about 2e-2.) Matrices marked `exact` use 23 bits: MoE models amplify small errors from
+// layer to layer, on Qwen4-35B from 1e-4 to more than 1e-1 of the logits.
 import "std/mem.lane";
 import "config.lane";
 import "quant.lane";
@@ -14,7 +16,8 @@ const INT_BATCH: u64 = 8; // tokens per batch
 @cfg(aarch64)
 @inline(always)
 fn has_int_kernel(k: WeightKind, cols: u64) -> bool {
-    return (k == WeightKind.GGUF_Q4_K || k == WeightKind.GGUF_Q5_K || k == WeightKind.GGUF_Q6_K)
+    return (k == WeightKind.GGUF_Q4_K || k == WeightKind.GGUF_Q5_K || k == WeightKind.GGUF_Q6_K
+        || k == WeightKind.GGUF_Q8_0 || k == WeightKind.GGUF_IQ4_XS)
         && (cols & 255) == 0 && cols <= INT_MAX_COLS;
 }
 
@@ -47,7 +50,13 @@ fn int_hi(v: i32x16) -> i8x16 { return cast((v + splat(i32x16, 128)) >> splat(i3
 
 @cfg(aarch64)
 @inline(always)
-fn int_scale(max_abs: f32) -> f32 { return max_abs * (1.0 / 32512.0); } // keeps hi within 127
+fn int_top(v: i32x16) -> i8x16 { return cast((v + splat(i32x16, 0x8080)) >> splat(i32x16, 16), i8x16); }
+
+@cfg(aarch64)
+@inline(always)
+fn int_scale(max_abs: f32, exact: bool) -> f32 { // 16 bits: keeps hi within 127. 23 bits: the limit of int_round
+    return max_abs * select(exact, 1.0 / 4194000.0, 1.0 / 32512.0);
+}
 
 @cfg(aarch64)
 @inline(always)
@@ -73,14 +82,62 @@ fn int_scales_mins(p: *const u8) -> i32x16 {
     return cast(bitcast(v, u8x16), i32x16);
 }
 
-// Weights 16 * half .. + 15 of group g (32 weights) of a Q4_K block, or a Q5_K block if `five`
+// The 8 scales of an IQ4_XS block: 4 bits each in scales_l, and 2 more in scales_h, minus 32. No minimums
+@cfg(aarch64)
+const INT_SHIFT_L: [i32; 8] = [0, 4, 8, 12, 16, 20, 24, 28];
+@cfg(aarch64)
+const INT_SHIFT_H: [i32; 8] = [0, 2, 4, 6, 8, 10, 12, 14];
 @cfg(aarch64)
 @inline(always)
-fn int_w45(blk: *const u8, g: u64, half: u64, five: bool) -> i8x16 {
-    let nib: *const u8 = ptr_add(blk, select(five, 48, 16) + (g >> 1) * 32 + half * 16);
+fn int_scales_xs(blk: *const u8) -> i32x16 {
+    let high: i32 = cast(*cast(ptr_add(blk, 2), *const u16), i32);
+    let low: i32 = *cast(ptr_add(blk, 4), *const i32);
+    let l: i32x8 = (splat(i32x8, low) >> load_unaligned(i32x8, &INT_SHIFT_L[0])) & splat(i32x8, 15);
+    let h: i32x8 = (splat(i32x8, high) >> load_unaligned(i32x8, &INT_SHIFT_H[0])) & splat(i32x8, 3);
+    let sc: i32x8 = (l | (h << splat(i32x8, 4))) - splat(i32x8, 32);
+    return shuffle(sc, splat(i32x8, 0), 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+
+@cfg(aarch64)
+const INT_IQ4_TABLE: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+// Formats with 8 groups of 32 weights per block
+@cfg(aarch64)
+const INT_Q4: u32 = 0;
+@cfg(aarch64)
+const INT_Q5: u32 = 1;
+@cfg(aarch64)
+const INT_XS: u32 = 2;
+@cfg(aarch64)
+const INT_Q6: u32 = 3; // 16 groups of 16; only for int_batch_rows
+
+@cfg(aarch64)
+@inline(always)
+fn int_block_bytes(form: u32) -> u64 {
+    return select(form == INT_Q4, 144, select(form == INT_Q5, 176, select(form == INT_XS, 136, 210)));
+}
+
+@cfg(aarch64)
+@inline(always)
+fn int_group_scales(blk: *const u8, form: u32) -> i32x16 {
+    if form == INT_XS { return int_scales_xs(blk); }
+    return int_scales_mins(ptr_add(blk, 4));
+}
+
+// Weights 16 * half .. + 15 of group g (32 weights)
+@cfg(aarch64)
+@inline(always)
+fn int_w32(blk: *const u8, g: u64, half: u64, form: u32) -> i8x16 {
+    if form == INT_XS {
+        let b: u8x16 = load_unaligned(u8x16, ptr_add(blk, 8 + g * 16));
+        let table: i8x16 = load_unaligned(i8x16, &INT_IQ4_TABLE[0]);
+        if half == 0 { return lookup16(table, b & splat(u8x16, 15)); }
+        return lookup16(table, b >> splat(u8x16, 4));
+    }
+    let nib: *const u8 = ptr_add(blk, select(form == INT_Q5, 48, 16) + (g >> 1) * 32 + half * 16);
     var q: u8x16 = load_unaligned(u8x16, nib);
     if (g & 1) == 0 { q = q & splat(u8x16, 15); } else { q = q >> splat(u8x16, 4); }
-    if five {
+    if form == INT_Q5 {
         let high: u8x16 = load_unaligned(u8x16, ptr_add(blk, 16 + half * 16));
         q = q | (((high >> splat(u8x16, cast(g, u8))) & splat(u8x16, 1)) << splat(u8x16, 4));
     }
@@ -107,7 +164,8 @@ fn int_w6(blk: *const u8, g: u64) -> i8x16 {
 struct align(64) IntX {
     hi: [i8; 16384],
     lo: [i8; 16384],
-    sums: [i32; 512],  // of 32 rounded values each
+    top: [i8; 16384],  // only for exact matrices
+    sums: [f32; 512],  // of 32 rounded values each
     scales: [f32; 64], // per 256 values
 }
 
@@ -115,11 +173,11 @@ struct align(64) IntX {
 @inline(never)
 @hot
 @fastmath
-fn int_pack_x(x: *const f32, out: *IntX, cols: u64) -> void {
+fn int_pack_x(x: *const f32, out: *IntX, cols: u64, exact: bool) -> void {
     var sb: u64 = 0;
     while sb < (cols >> 8) {
         let xs: *const f32 = ptr_add(x, sb << 8);
-        let scale: f32 = int_scale(int_max_abs(xs));
+        let scale: f32 = int_scale(int_max_abs(xs), exact);
         let inv: f32x16 = splat(f32x16, int_inverse(scale));
         out.scales[sb] = scale;
         var g: u64 = 0;
@@ -131,7 +189,11 @@ fn int_pack_x(x: *const f32, out: *IntX, cols: u64) -> void {
             store_aligned(&out.hi[at + 16], int_hi(b));
             store_aligned(&out.lo[at], cast(a, i8x16));
             store_aligned(&out.lo[at + 16], cast(b, i8x16));
-            out.sums[(sb << 3) + g] = hsum(a + b);
+            if exact {
+                store_aligned(&out.top[at], int_top(a));
+                store_aligned(&out.top[at + 16], int_top(b));
+            }
+            out.sums[(sb << 3) + g] = cast(hsum(a + b), f32);
             g += 1;
         }
         sb += 1;
@@ -141,19 +203,25 @@ fn int_pack_x(x: *const f32, out: *IntX, cols: u64) -> void {
 // Products of group g with one half of x, as four partial sums
 @cfg(aarch64)
 @inline(always)
-fn int_dot45(blk: *const u8, x: *const i8, g: u64, five: bool) -> i32x4 {
-    let s: i32x4 = dot_i8(splat(i32x4, 0), int_w45(blk, g, 0, five), load_aligned(i8x16, ptr_add(x, g << 5)));
-    return dot_i8(s, int_w45(blk, g, 1, five), load_aligned(i8x16, ptr_add(x, (g << 5) + 16)));
+fn int_dot32(blk: *const u8, x: *const i8, g: u64, form: u32) -> i32x4 {
+    let s: i32x4 = dot_i8(splat(i32x4, 0), int_w32(blk, g, 0, form), load_aligned(i8x16, ptr_add(x, g << 5)));
+    return dot_i8(s, int_w32(blk, g, 1, form), load_aligned(i8x16, ptr_add(x, (g << 5) + 16)));
 }
 
 // Sum over the groups of scale * products
 @cfg(aarch64)
 @inline(always)
-fn int_sum45(blk: *const u8, x: *const i8, sm: i32x16, five: bool) -> i32x4 {
-    let a: i32x4 = int_pairs(int_pairs(int_dot45(blk, x, 0, five), int_dot45(blk, x, 1, five)), int_pairs(int_dot45(blk, x, 2, five), int_dot45(blk, x, 3, five)));
-    let b: i32x4 = int_pairs(int_pairs(int_dot45(blk, x, 4, five), int_dot45(blk, x, 5, five)), int_pairs(int_dot45(blk, x, 6, five), int_dot45(blk, x, 7, five)));
+fn int_sum32(blk: *const u8, x: *const i8, sm: i32x16, form: u32) -> i32x4 {
+    let a: i32x4 = int_pairs(int_pairs(int_dot32(blk, x, 0, form), int_dot32(blk, x, 1, form)), int_pairs(int_dot32(blk, x, 2, form), int_dot32(blk, x, 3, form)));
+    let b: i32x4 = int_pairs(int_pairs(int_dot32(blk, x, 4, form), int_dot32(blk, x, 5, form)), int_pairs(int_dot32(blk, x, 6, form), int_dot32(blk, x, 7, form)));
     return a * shuffle(sm, sm, 0, 1, 2, 3) + b * shuffle(sm, sm, 4, 5, 6, 7);
 }
+
+// With the sums of the top bytes
+@cfg(aarch64)
+@inline(always)
+@fastmath
+fn int_join3(top: i32x4, v: f32x4) -> f32x4 { return fma(cast(top, f32x4), splat(f32x4, 65536.0), v); }
 
 @cfg(aarch64)
 @inline(always)
@@ -163,8 +231,8 @@ fn int_join(hi: i32x4, lo: i32x4) -> f32x4 { return fma(cast(hi, f32x4), splat(f
 @cfg(aarch64)
 @inline(always)
 @fastmath
-fn int_rows45(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, five: bool) -> void {
-    let bb: u64 = select(five, 176, 144);
+fn int_rows32(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, form: u32, exact: bool) -> void {
+    let bb: u64 = int_block_bytes(form);
     var r: u64 = r0;
     while r < r1 {
         let row: *const u8 = ptr_add(data, r * nsb * bb);
@@ -172,17 +240,22 @@ fn int_rows45(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1:
         var sb: u64 = 0;
         while sb < nsb {
             let blk: *const u8 = ptr_add(row, sb * bb);
-            let sm: i32x16 = int_scales_mins(ptr_add(blk, 4));
+            let sm: i32x16 = int_group_scales(blk, form);
             let scale: f32 = x.scales[sb];
             let d: f32 = cast(*cast(blk, *const f16), f32) * scale;
-            let dm: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32) * scale;
-            let hi: i32x4 = int_sum45(blk, &x.hi[sb << 8], sm, five);
-            let lo: i32x4 = int_sum45(blk, &x.lo[sb << 8], sm, five);
-            let sums: *const i32 = &x.sums[sb << 3];
-            let mins: i32x4 = shuffle(sm, sm, 8, 9, 10, 11) * load_unaligned(i32x4, sums)
-                + shuffle(sm, sm, 12, 13, 14, 15) * load_unaligned(i32x4, ptr_add(sums, 4));
-            acc = fma(int_join(hi, lo), splat(f32x4, d), acc);
-            acc = fma(cast(mins, f32x4), splat(f32x4, -dm), acc);
+            let hi: i32x4 = int_sum32(blk, &x.hi[sb << 8], sm, form);
+            let lo: i32x4 = int_sum32(blk, &x.lo[sb << 8], sm, form);
+            var v: f32x4 = int_join(hi, lo);
+            if exact { v = int_join3(int_sum32(blk, &x.top[sb << 8], sm, form), v); }
+            acc = fma(v, splat(f32x4, d), acc);
+            if form != INT_XS {
+                let dm: f32 = cast(*cast(ptr_add(blk, 2), *const f16), f32) * scale;
+                let sums: *const f32 = &x.sums[sb << 3];
+                let m: f32x16 = cast(sm, f32x16);
+                let mins: f32x4 = fma(shuffle(m, m, 8, 9, 10, 11), load_unaligned(f32x4, sums),
+                    shuffle(m, m, 12, 13, 14, 15) * load_unaligned(f32x4, ptr_add(sums, 4)));
+                acc = fma(mins, splat(f32x4, -dm), acc);
+            }
             sb += 1;
         }
         out[r] = hsum(acc);
@@ -194,16 +267,77 @@ fn int_rows45(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1:
 @inline(never)
 @hot
 @fastmath
-fn int_rows_q4(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64) -> void {
-    int_rows45(data, x, out, nsb, r0, r1, false);
+fn int_rows_q4(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_rows32(data, x, out, nsb, r0, r1, INT_Q4, true); } else { int_rows32(data, x, out, nsb, r0, r1, INT_Q4, false); }
 }
 
 @cfg(aarch64)
 @inline(never)
 @hot
 @fastmath
-fn int_rows_q5(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64) -> void {
-    int_rows45(data, x, out, nsb, r0, r1, true);
+fn int_rows_q5(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_rows32(data, x, out, nsb, r0, r1, INT_Q5, true); } else { int_rows32(data, x, out, nsb, r0, r1, INT_Q5, false); }
+}
+
+@cfg(aarch64)
+@inline(never)
+@hot
+@fastmath
+fn int_rows_xs(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_rows32(data, x, out, nsb, r0, r1, INT_XS, true); } else { int_rows32(data, x, out, nsb, r0, r1, INT_XS, false); }
+}
+
+// 4 blocks of 32 Q8_0 weights, each with its own F16 scale in front of it
+@cfg(aarch64)
+@inline(always)
+fn int_dot8(blk: *const u8, x: *const i8) -> i32x4 {
+    let w: *const i8 = cast(ptr_add(blk, 2), *const i8);
+    let s: i32x4 = dot_i8(splat(i32x4, 0), load_unaligned(i8x16, w), load_aligned(i8x16, x));
+    return dot_i8(s, load_unaligned(i8x16, ptr_add(w, 16)), load_aligned(i8x16, ptr_add(x, 16)));
+}
+
+@cfg(aarch64)
+@inline(always)
+fn int_four8(p: *const u8, x: *const i8) -> i32x4 {
+    return int_pairs(int_pairs(int_dot8(p, x), int_dot8(ptr_add(p, 34), ptr_add(x, 32))),
+        int_pairs(int_dot8(ptr_add(p, 68), ptr_add(x, 64)), int_dot8(ptr_add(p, 102), ptr_add(x, 96))));
+}
+
+@cfg(aarch64)
+@inline(always)
+@fastmath
+fn int_sum8(p: *const u8, hi: *const i8, lo: *const i8, top: *const i8, acc: f32x4, exact: bool) -> f32x4 {
+    var d: f16x4 = splat(f16x4, *cast(p, *const f16));
+    d = insert(d, 1, *cast(ptr_add(p, 34), *const f16));
+    d = insert(d, 2, *cast(ptr_add(p, 68), *const f16));
+    d = insert(d, 3, *cast(ptr_add(p, 102), *const f16));
+    let v: i32x4 = (int_four8(p, hi) << splat(i32x4, 8)) + int_four8(p, lo); // at most 32 * 128 * 32640
+    var f: f32x4 = cast(v, f32x4);
+    if exact { f = int_join3(int_four8(p, top), f); }
+    return fma(f, cast(d, f32x4), acc);
+}
+
+@cfg(aarch64)
+@inline(always)
+@fastmath
+fn int_rows_q8_any(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    var r: u64 = r0;
+    while r < r1 {
+        let row: *const u8 = ptr_add(data, r * nsb * 272);
+        var acc: f32x4 = splat(f32x4, 0.0);
+        var sb: u64 = 0;
+        while sb < nsb {
+            let p: *const u8 = ptr_add(row, sb * 272);
+            let hi: *const i8 = &x.hi[sb << 8];
+            let lo: *const i8 = &x.lo[sb << 8];
+            let top: *const i8 = &x.top[sb << 8];
+            let s: f32x4 = int_sum8(p, hi, lo, top, splat(f32x4, 0.0), exact);
+            acc = fma(int_sum8(ptr_add(p, 136), ptr_add(hi, 128), ptr_add(lo, 128), ptr_add(top, 128), s, exact), splat(f32x4, x.scales[sb]), acc);
+            sb += 1;
+        }
+        out[r] = hsum(acc);
+        r += 1;
+    }
 }
 
 @cfg(aarch64)
@@ -226,10 +360,9 @@ fn int_sum6(blk: *const u8, x: *const i8, sc: i32x16) -> i32x4 {
 }
 
 @cfg(aarch64)
-@inline(never)
-@hot
+@inline(always)
 @fastmath
-fn int_rows_q6(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64) -> void {
+fn int_rows_q6_any(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
     var r: u64 = r0;
     while r < r1 {
         let row: *const u8 = ptr_add(data, r * nsb * 210);
@@ -239,7 +372,8 @@ fn int_rows_q6(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1
             let blk: *const u8 = ptr_add(row, sb * 210);
             let sc: i32x16 = cast(load_unaligned(i8x16, cast(ptr_add(blk, 192), *const i8)), i32x16);
             let d: f32 = cast(*cast(ptr_add(blk, 208), *const f16), f32) * x.scales[sb];
-            let v: f32x4 = int_join(int_sum6(blk, &x.hi[sb << 8], sc), int_sum6(blk, &x.lo[sb << 8], sc));
+            var v: f32x4 = int_join(int_sum6(blk, &x.hi[sb << 8], sc), int_sum6(blk, &x.lo[sb << 8], sc));
+            if exact { v = int_join3(int_sum6(blk, &x.top[sb << 8], sc), v); }
             acc = fma(v, splat(f32x4, d), acc);
             sb += 1;
         }
@@ -250,14 +384,32 @@ fn int_rows_q6(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1
 
 @cfg(aarch64)
 @inline(never)
+@hot
+@fastmath
+fn int_rows_q6(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_rows_q6_any(data, x, out, nsb, r0, r1, true); } else { int_rows_q6_any(data, x, out, nsb, r0, r1, false); }
+}
+
+@cfg(aarch64)
+@inline(never)
+@hot
+@fastmath
+fn int_rows_q8(data: *const u8, x: *const IntX, out: *f32, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_rows_q8_any(data, x, out, nsb, r0, r1, true); } else { int_rows_q8_any(data, x, out, nsb, r0, r1, false); }
+}
+
+@cfg(aarch64)
+@inline(never)
 fn int_matvec(mat: *const WeightMat, x: *const f32, out: *f32, r0: u64, r1: u64) -> void {
     if r0 >= r1 { return; }
     var xi: IntX;
-    int_pack_x(x, &xi, mat.cols);
+    int_pack_x(x, &xi, mat.cols, mat.exact);
     let nsb: u64 = mat.cols >> 8;
-    if mat.kind == WeightKind.GGUF_Q4_K { int_rows_q4(mat.data, &xi, out, nsb, r0, r1); }
-    else if mat.kind == WeightKind.GGUF_Q5_K { int_rows_q5(mat.data, &xi, out, nsb, r0, r1); }
-    else { int_rows_q6(mat.data, &xi, out, nsb, r0, r1); }
+    if mat.kind == WeightKind.GGUF_Q4_K { int_rows_q4(mat.data, &xi, out, nsb, r0, r1, mat.exact); }
+    else if mat.kind == WeightKind.GGUF_Q5_K { int_rows_q5(mat.data, &xi, out, nsb, r0, r1, mat.exact); }
+    else if mat.kind == WeightKind.GGUF_Q8_0 { int_rows_q8(mat.data, &xi, out, nsb, r0, r1, mat.exact); }
+    else if mat.kind == WeightKind.GGUF_IQ4_XS { int_rows_xs(mat.data, &xi, out, nsb, r0, r1, mat.exact); }
+    else { int_rows_q6(mat.data, &xi, out, nsb, r0, r1, mat.exact); }
 }
 
 @cfg(x86_64)
@@ -270,7 +422,8 @@ fn int_matvec(mat: *const WeightMat, x: *const f32, out: *f32, r0: u64, r1: u64)
 struct align(64) IntBatch {
     hi: [i8; 131072],  // [4 token pairs, cols * 2]
     lo: [i8; 131072],
-    sums: [i32; 4096], // [cols / 32, 8 tokens]
+    top: [i8; 131072],  // only for exact matrices
+    sums: [f32; 4096], // [cols / 32, 8 tokens]
     scales: [f32; 512], // [cols / 256, 8 tokens]
 }
 
@@ -286,7 +439,7 @@ fn int_store_half(v: i8x16, dst: *i8, stride: u64) -> void {
 @inline(never)
 @hot
 @fastmath
-fn int_pack_batch(x: *const f32, bt: u64, out: *IntBatch, cols: u64) -> void {
+fn int_pack_batch(x: *const f32, bt: u64, out: *IntBatch, cols: u64, exact: bool) -> void {
     var t: u64 = 0;
     while t < INT_BATCH {
         let at0: u64 = (t >> 1) * cols * 2 + (t & 1) * 8;
@@ -294,7 +447,7 @@ fn int_pack_batch(x: *const f32, bt: u64, out: *IntBatch, cols: u64) -> void {
         while sb < (cols >> 8) {
             // Missing tokens count as zeros
             let xs: *const f32 = ptr_add(x, select(t < bt, t, 0) * cols + (sb << 8));
-            let scale: f32 = select(t < bt, int_scale(int_max_abs(xs)), 0.0);
+            let scale: f32 = select(t < bt, int_scale(int_max_abs(xs), exact), 0.0);
             let inv: f32x16 = splat(f32x16, int_inverse(scale));
             out.scales[sb * INT_BATCH + t] = scale;
             var g: u64 = 0;
@@ -306,7 +459,11 @@ fn int_pack_batch(x: *const f32, bt: u64, out: *IntBatch, cols: u64) -> void {
                 int_store_half(int_hi(b), &out.hi[at0 + i * 2 + 32], 16);
                 int_store_half(cast(a, i8x16), &out.lo[at0 + i * 2], 16);
                 int_store_half(cast(b, i8x16), &out.lo[at0 + i * 2 + 32], 16);
-                out.sums[((sb << 3) + g) * INT_BATCH + t] = hsum(a + b);
+                if exact {
+                    int_store_half(int_top(a), &out.top[at0 + i * 2], 16);
+                    int_store_half(int_top(b), &out.top[at0 + i * 2 + 32], 16);
+                }
+                out.sums[((sb << 3) + g) * INT_BATCH + t] = cast(hsum(a + b), f32);
                 g += 1;
             }
             sb += 1;
@@ -340,10 +497,9 @@ fn int_mm(w0: i8x16, w1: i8x16, w2: i8x16, w3: i8x16, x: *const i8, two: bool) -
 @cfg(aarch64)
 @inline(always)
 @fastmath
-fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, bits: u32) -> void {
-    let six: bool = bits == 6;
-    let five: bool = bits == 5;
-    let bb: u64 = select(six, 210, select(five, 176, 144));
+fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, form: u32, exact: bool) -> void {
+    let six: bool = form == INT_Q6;
+    let bb: u64 = int_block_bytes(form);
     let groups: u64 = select(six, 16, 8);
     let step: u64 = select(six, 32, 64); // bytes of x per group and token pair
     let p1: u64 = nsb << 9;              // bytes of x per token pair
@@ -365,6 +521,7 @@ fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_s
             let b1: *const u8 = ptr_add(row1, sb * bb);
             let hp: *const i8 = &x.hi[sb << 9];
             let lp: *const i8 = &x.lo[sb << 9];
+            let tp: *const i8 = &x.top[sb << 9];
             let ts: f32x8 = load_aligned(f32x8, &x.scales[sb * INT_BATCH]);
             var d0: f32 = 0.0; var d1: f32 = 0.0;
             if six {
@@ -373,24 +530,27 @@ fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_s
                 d0 = cast(*cast(ptr_add(b0, 208), *const f16), f32);
                 d1 = cast(*cast(ptr_add(b1, 208), *const f16), f32);
             } else {
-                store_unaligned(&sc0[0], int_scales_mins(ptr_add(b0, 4)));
-                store_unaligned(&sc1[0], int_scales_mins(ptr_add(b1, 4)));
+                store_unaligned(&sc0[0], int_group_scales(b0, form));
+                store_unaligned(&sc1[0], int_group_scales(b1, form));
                 d0 = cast(*cast(b0, *const f16), f32);
                 d1 = cast(*cast(b1, *const f16), f32);
-                var n0: i32x8 = splat(i32x8, 0);
-                var n1: i32x8 = n0;
-                var k: u64 = 0;
-                while k < 8 {
-                    let sums: i32x8 = load_aligned(i32x8, &x.sums[((sb << 3) + k) * INT_BATCH]);
-                    n0 = n0 + sums * splat(i32x8, sc0[8 + k]);
-                    n1 = n1 + sums * splat(i32x8, sc1[8 + k]);
-                    k += 1;
+                if form != INT_XS {
+                    var n0: f32x8 = splat(f32x8, 0.0);
+                    var n1: f32x8 = n0;
+                    var k: u64 = 0;
+                    while k < 8 {
+                        let sums: f32x8 = load_aligned(f32x8, &x.sums[((sb << 3) + k) * INT_BATCH]);
+                        n0 = fma(sums, splat(f32x8, cast(sc0[8 + k], f32)), n0);
+                        n1 = fma(sums, splat(f32x8, cast(sc1[8 + k], f32)), n1);
+                        k += 1;
+                    }
+                    m0 = fma(n0, ts * splat(f32x8, cast(*cast(ptr_add(b0, 2), *const f16), f32)), m0);
+                    m1 = fma(n1, ts * splat(f32x8, cast(*cast(ptr_add(b1, 2), *const f16), f32)), m1);
                 }
-                m0 = fma(cast(n0, f32x8), ts * splat(f32x8, cast(*cast(ptr_add(b0, 2), *const f16), f32)), m0);
-                m1 = fma(cast(n1, f32x8), ts * splat(f32x8, cast(*cast(ptr_add(b1, 2), *const f16), f32)), m1);
             }
             var h0: i32x4 = splat(i32x4, 0); var h1: i32x4 = h0; var h2: i32x4 = h0; var h3: i32x4 = h0;
             var l0: i32x4 = h0; var l1: i32x4 = h0; var l2: i32x4 = h0; var l3: i32x4 = h0;
+            var t0: i32x4 = h0; var t1: i32x4 = h0; var t2: i32x4 = h0; var t3: i32x4 = h0;
             var g: u64 = 0;
             while g < groups {
                 var w0: i8x16 = splat(i8x16, 0); var w1: i8x16 = w0; var w2: i8x16 = w0; var w3: i8x16 = w0;
@@ -399,10 +559,10 @@ fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_s
                     let v: i8x16 = int_w6(b1, g);
                     w0 = int_zip_lo(u, v); w1 = int_zip_hi(u, v);
                 } else {
-                    let u: i8x16 = int_w45(b0, g, 0, five);
-                    let v: i8x16 = int_w45(b1, g, 0, five);
-                    let y: i8x16 = int_w45(b0, g, 1, five);
-                    let z: i8x16 = int_w45(b1, g, 1, five);
+                    let u: i8x16 = int_w32(b0, g, 0, form);
+                    let v: i8x16 = int_w32(b1, g, 0, form);
+                    let y: i8x16 = int_w32(b0, g, 1, form);
+                    let z: i8x16 = int_w32(b1, g, 1, form);
                     w0 = int_zip_lo(u, v); w1 = int_zip_hi(u, v); w2 = int_zip_lo(y, z); w3 = int_zip_hi(y, z);
                 }
                 let s0: i32x4 = splat(i32x4, sc0[g]);
@@ -416,13 +576,21 @@ fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_s
                 l2 = l2 + int_mm(w0, w1, w2, w3, ptr_add(lp, o + p1 * 2), !six) * sc;
                 h3 = h3 + int_mm(w0, w1, w2, w3, ptr_add(hp, o + p1 * 3), !six) * sc;
                 l3 = l3 + int_mm(w0, w1, w2, w3, ptr_add(lp, o + p1 * 3), !six) * sc;
+                if exact {
+                    t0 = t0 + int_mm(w0, w1, w2, w3, ptr_add(tp, o), !six) * sc;
+                    t1 = t1 + int_mm(w0, w1, w2, w3, ptr_add(tp, o + p1), !six) * sc;
+                    t2 = t2 + int_mm(w0, w1, w2, w3, ptr_add(tp, o + p1 * 2), !six) * sc;
+                    t3 = t3 + int_mm(w0, w1, w2, w3, ptr_add(tp, o + p1 * 3), !six) * sc;
+                }
                 g += 1;
             }
             let d: f32x4 = shuffle(splat(f32x4, d0), splat(f32x4, d1), 0, 1, 4, 5);
-            a0 = fma(int_join(h0, l0), d * shuffle(ts, ts, 0, 1, 0, 1), a0);
-            a1 = fma(int_join(h1, l1), d * shuffle(ts, ts, 2, 3, 2, 3), a1);
-            a2 = fma(int_join(h2, l2), d * shuffle(ts, ts, 4, 5, 4, 5), a2);
-            a3 = fma(int_join(h3, l3), d * shuffle(ts, ts, 6, 7, 6, 7), a3);
+            var v0: f32x4 = int_join(h0, l0); var v1: f32x4 = int_join(h1, l1); var v2: f32x4 = int_join(h2, l2); var v3: f32x4 = int_join(h3, l3);
+            if exact { v0 = int_join3(t0, v0); v1 = int_join3(t1, v1); v2 = int_join3(t2, v2); v3 = int_join3(t3, v3); }
+            a0 = fma(v0, d * shuffle(ts, ts, 0, 1, 0, 1), a0);
+            a1 = fma(v1, d * shuffle(ts, ts, 2, 3, 2, 3), a1);
+            a2 = fma(v2, d * shuffle(ts, ts, 4, 5, 4, 5), a2);
+            a3 = fma(v3, d * shuffle(ts, ts, 6, 7, 6, 7), a3);
             sb += 1;
         }
         store_unaligned(&res[0], a0); store_unaligned(&res[4], a1); store_unaligned(&res[8], a2); store_unaligned(&res[12], a3);
@@ -442,24 +610,105 @@ fn int_batch_rows(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_s
 @inline(never)
 @hot
 @fastmath
-fn int_batch_q4(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64) -> void {
-    int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, 4);
+fn int_batch_q4(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q4, true); } else { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q4, false); }
 }
 
 @cfg(aarch64)
 @inline(never)
 @hot
 @fastmath
-fn int_batch_q5(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64) -> void {
-    int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, 5);
+fn int_batch_q5(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q5, true); } else { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q5, false); }
 }
 
 @cfg(aarch64)
 @inline(never)
 @hot
 @fastmath
-fn int_batch_q6(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64) -> void {
-    int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, 6);
+fn int_batch_q6(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q6, true); } else { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_Q6, false); }
+}
+
+@cfg(aarch64)
+@inline(never)
+@hot
+@fastmath
+fn int_batch_xs(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_XS, true); } else { int_batch_rows(data, x, out, bt, out_stride, nsb, r0, r1, INT_XS, false); }
+}
+
+// Products of 32 weights of two rows with one token pair
+@cfg(aarch64)
+@inline(always)
+@fastmath
+fn int_mm8(w0: i8x16, w1: i8x16, w2: i8x16, w3: i8x16, hi: *const i8, lo: *const i8, top: *const i8, exact: bool) -> f32x4 {
+    let v: f32x4 = cast((int_mm(w0, w1, w2, w3, hi, true) << splat(i32x4, 8)) + int_mm(w0, w1, w2, w3, lo, true), f32x4);
+    if exact { return int_join3(int_mm(w0, w1, w2, w3, top, true), v); }
+    return v;
+}
+
+@cfg(aarch64)
+@inline(always)
+@fastmath
+fn int_batch_q8_any(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    let p1: u64 = nsb << 9; // bytes of x per token pair
+    var res: [f32; 16];     // [4 token pairs, 2 rows, 2 tokens]
+    var r: u64 = r0;
+    while r < r1 {
+        let odd: bool = r + 1 == r1; // the last row alone is paired with itself
+        let row0: *const u8 = ptr_add(data, r * nsb * 272);
+        let row1: *const u8 = select(odd, row0, ptr_add(row0, nsb * 272));
+        var a0: f32x4 = splat(f32x4, 0.0); var a1: f32x4 = a0; var a2: f32x4 = a0; var a3: f32x4 = a0;
+        var sb: u64 = 0;
+        while sb < nsb {
+            let ts: f32x8 = load_aligned(f32x8, &x.scales[sb * INT_BATCH]);
+            var s0: f32x4 = splat(f32x4, 0.0); var s1: f32x4 = s0; var s2: f32x4 = s0; var s3: f32x4 = s0;
+            var g: u64 = 0;
+            while g < 8 {
+                let b0: *const u8 = ptr_add(row0, sb * 272 + g * 34);
+                let b1: *const u8 = ptr_add(row1, sb * 272 + g * 34);
+                let u: i8x16 = load_unaligned(i8x16, cast(ptr_add(b0, 2), *const i8));
+                let v: i8x16 = load_unaligned(i8x16, cast(ptr_add(b1, 2), *const i8));
+                let y: i8x16 = load_unaligned(i8x16, cast(ptr_add(b0, 18), *const i8));
+                let z: i8x16 = load_unaligned(i8x16, cast(ptr_add(b1, 18), *const i8));
+                let w0: i8x16 = int_zip_lo(u, v); let w1: i8x16 = int_zip_hi(u, v);
+                let w2: i8x16 = int_zip_lo(y, z); let w3: i8x16 = int_zip_hi(y, z);
+                let hp: *const i8 = &x.hi[(sb << 9) + (g << 6)];
+                let lp: *const i8 = &x.lo[(sb << 9) + (g << 6)];
+                let tp: *const i8 = &x.top[(sb << 9) + (g << 6)];
+                var d: f32x4 = splat(f32x4, cast(*cast(b0, *const f16), f32));
+                d = shuffle(d, splat(f32x4, cast(*cast(b1, *const f16), f32)), 0, 1, 4, 5);
+                s0 = fma(int_mm8(w0, w1, w2, w3, hp, lp, tp, exact), d, s0);
+                s1 = fma(int_mm8(w0, w1, w2, w3, ptr_add(hp, p1), ptr_add(lp, p1), ptr_add(tp, p1), exact), d, s1);
+                s2 = fma(int_mm8(w0, w1, w2, w3, ptr_add(hp, p1 * 2), ptr_add(lp, p1 * 2), ptr_add(tp, p1 * 2), exact), d, s2);
+                s3 = fma(int_mm8(w0, w1, w2, w3, ptr_add(hp, p1 * 3), ptr_add(lp, p1 * 3), ptr_add(tp, p1 * 3), exact), d, s3);
+                g += 1;
+            }
+            a0 = fma(s0, shuffle(ts, ts, 0, 1, 0, 1), a0);
+            a1 = fma(s1, shuffle(ts, ts, 2, 3, 2, 3), a1);
+            a2 = fma(s2, shuffle(ts, ts, 4, 5, 4, 5), a2);
+            a3 = fma(s3, shuffle(ts, ts, 6, 7, 6, 7), a3);
+            sb += 1;
+        }
+        store_unaligned(&res[0], a0); store_unaligned(&res[4], a1); store_unaligned(&res[8], a2); store_unaligned(&res[12], a3);
+        var t: u64 = 0;
+        while t < bt {
+            let at: u64 = (t >> 1) * 4 + (t & 1);
+            out[t * out_stride + r] = res[at];
+            if !odd { out[t * out_stride + r + 1] = res[at + 2]; }
+            t += 1;
+        }
+        r += 2;
+    }
+}
+
+@cfg(aarch64)
+@inline(never)
+@hot
+@fastmath
+fn int_batch_q8(data: *const u8, x: *const IntBatch, out: *f32, bt: u64, out_stride: u64, nsb: u64, r0: u64, r1: u64, exact: bool) -> void {
+    if exact { int_batch_q8_any(data, x, out, bt, out_stride, nsb, r0, r1, true); } else { int_batch_q8_any(data, x, out, bt, out_stride, nsb, r0, r1, false); }
 }
 
 // x [bt, cols] -> out [bt, out_stride]
@@ -478,10 +727,12 @@ fn int_mat_batch(mat: *const WeightMat, x: *const f32, out: *f32, bt: u64, out_s
             int_matvec(mat, xs, ot, r0, r1);
             t += 1;
         } else {
-            int_pack_batch(xs, n, &xi, mat.cols);
-            if mat.kind == WeightKind.GGUF_Q4_K { int_batch_q4(mat.data, &xi, ot, n, out_stride, nsb, r0, r1); }
-            else if mat.kind == WeightKind.GGUF_Q5_K { int_batch_q5(mat.data, &xi, ot, n, out_stride, nsb, r0, r1); }
-            else { int_batch_q6(mat.data, &xi, ot, n, out_stride, nsb, r0, r1); }
+            int_pack_batch(xs, n, &xi, mat.cols, mat.exact);
+            if mat.kind == WeightKind.GGUF_Q4_K { int_batch_q4(mat.data, &xi, ot, n, out_stride, nsb, r0, r1, mat.exact); }
+            else if mat.kind == WeightKind.GGUF_Q5_K { int_batch_q5(mat.data, &xi, ot, n, out_stride, nsb, r0, r1, mat.exact); }
+            else if mat.kind == WeightKind.GGUF_Q8_0 { int_batch_q8(mat.data, &xi, ot, n, out_stride, nsb, r0, r1, mat.exact); }
+            else if mat.kind == WeightKind.GGUF_IQ4_XS { int_batch_xs(mat.data, &xi, ot, n, out_stride, nsb, r0, r1, mat.exact); }
+            else { int_batch_q6(mat.data, &xi, ot, n, out_stride, nsb, r0, r1, mat.exact); }
             t += n;
         }
     }

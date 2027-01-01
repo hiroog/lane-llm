@@ -1,0 +1,124 @@
+// tests/int_check.lane — Compares the ARM64 integer kernels with the F32 kernels on random Q4_K, Q5_K and Q6_K matrices
+// Build and run: lanec run tests/int_check.lane --std-dir ../lane/std
+import "std/mem.lane";
+import "std/time.lane";
+import "../src/config.lane";
+import "../src/quant.lane";
+import "../src/kernels.lane";
+
+extern "C" fn printf(fmt: *const u8, ...) -> i32;
+
+const ROWS: u64 = 515; // not a multiple of any block size
+const MAX_BT: u64 = 19;
+
+fn next_random(s: *u64) -> u64 {
+    var v: u64 = *s;
+    v ^= v << 13; v ^= v >> 7; v ^= v << 17;
+    *s = v;
+    return v;
+}
+
+// Root mean square of the difference, relative to that of `want`
+fn relative_error(got: *const f32, want: *const f32, n: u64) -> f64 {
+    var e: f64 = 0.0;
+    var w: f64 = 0.0;
+    var i: u64 = 0;
+    while i < n {
+        let d: f64 = cast(got[i], f64) - cast(want[i], f64);
+        e += d * d;
+        w += cast(want[i], f64) * cast(want[i], f64);
+        i += 1;
+    }
+    return sqrt(e / max(w, 1.0e-30));
+}
+
+fn check(kind: WeightKind, name: *const u8, cols: u64) -> bool {
+    let bytes: u64 = mat_storage_bytes(kind, ROWS, cols);
+    let data: *u8 = alloc_aligned64(bytes + 64);
+    var seed: u64 = 88172645463325252;
+    var i: u64 = 0;
+    while i < bytes { data[i] = cast(next_random(&seed) >> 32, u8); i += 1; }
+    let bb: u64 = bytes / ROWS / (cols >> 8);
+    i = 0;
+    while i < ROWS * (cols >> 8) {
+        let blk: *u8 = ptr_add(data, i * bb);
+        let d: f32 = 0.0005 + 0.0001 * cast(i % 9, f32);
+        if kind == WeightKind.GGUF_Q6_K { *cast(ptr_add(blk, 208), *f16) = cast(d, f16); }
+        else {
+            *cast(blk, *f16) = cast(d, f16);
+            *cast(ptr_add(blk, 2), *f16) = cast(d * 7.0, f16);
+        }
+        i += 1;
+    }
+    var mat: WeightMat;
+    mem_zero(cast(&mat, *u8), sizeof(WeightMat));
+    mat.kind = kind;
+    mat.data = data;
+    mat.rows = ROWS;
+    mat.cols = cols;
+
+    let x: *f32 = cast(alloc_aligned64(MAX_BT * cols * 4), *f32);
+    let want: *f32 = cast(alloc_aligned64(MAX_BT * ROWS * 4 + 64), *f32);
+    let got: *f32 = cast(alloc_aligned64(MAX_BT * ROWS * 4 + 64), *f32);
+    i = 0;
+    while i < MAX_BT * cols {
+        x[i] = (cast(next_random(&seed) >> 40, f32) / 16777216.0 - 0.5) * select(i % 401 == 7, 20.0, 1.0);
+        if i / cols == 3 && i % cols < 512 { x[i] = 0.0; } // blocks of zeros
+        i += 1;
+    }
+    mat_batch_quant_f32(&mat, x, want, MAX_BT, ROWS, 0, ROWS);
+
+    var ok: bool = true;
+    var worst: f64 = 0.0;
+    var bt: u64 = 1;
+    while bt <= MAX_BT {
+        i = 0;
+        while i < MAX_BT * ROWS { got[i] = -777.0; i += 1; }
+        // Two parts with odd borders, as threads would do it
+        int_mat_batch(&mat, x, got, bt, ROWS, 0, 129);
+        int_mat_batch(&mat, x, got, bt, ROWS, 129, ROWS);
+        worst = max(worst, relative_error(got, want, bt * ROWS));
+        i = bt * ROWS;
+        while i < MAX_BT * ROWS { if got[i] != -777.0 { ok = false; } i += 1; } // wrote too much
+        bt += 1;
+    }
+    if !(worst < 3.0e-4) { ok = false; }
+
+    var speed: [f64; 4];
+    var k: u64 = 0;
+    while k < 4 {
+        let t0: f64 = time_now_ms();
+        var reps: u64 = 0;
+        while time_now_ms() - t0 < 150.0 {
+            if k == 0 { matvec_seq(&mat, x, want, got, 0, ROWS); }
+            else if k == 1 { int_matvec(&mat, x, got, 0, ROWS); }
+            else if k == 2 { mat_batch_quant_f32(&mat, x, got, 16, ROWS, 0, ROWS); }
+            else { int_mat_batch(&mat, x, got, 16, ROWS, 0, ROWS); }
+            reps += 1;
+        }
+        speed[k] = cast(reps * ROWS * cols * select(k >= 2, 16, 1), f64) / (time_now_ms() - t0) * 1.0e-6;
+        k += 1;
+    }
+    printf("%s %5llu columns: error %.1e %s | one token %5.1f -> %5.1f, batch %5.1f -> %5.1f G weights/s\n",
+        name, cols, worst, select(ok, "OK", "WRONG"), speed[0], speed[1], speed[2], speed[3]);
+    free_aligned64(data);
+    free_aligned64(cast(x, *u8));
+    free_aligned64(cast(want, *u8));
+    free_aligned64(cast(got, *u8));
+    return ok;
+}
+
+fn main() -> i32 {
+    if !has_int_kernel(WeightKind.GGUF_Q4_K, 256) { printf("No integer kernels for this CPU\n"); return 0; }
+    var ok: bool = true;
+    let sizes: [u64; 4] = [256, 2560, 9728, 16384];
+    var i: u64 = 0;
+    while i < 4 {
+        if !check(WeightKind.GGUF_Q4_K, "Q4_K", sizes[i]) { ok = false; }
+        if !check(WeightKind.GGUF_Q5_K, "Q5_K", sizes[i]) { ok = false; }
+        if !check(WeightKind.GGUF_Q6_K, "Q6_K", sizes[i]) { ok = false; }
+        i += 1;
+    }
+    printf(select(ok, "ALL OK\n", "FAILED\n"));
+    return select(ok, 0, 1);
+}

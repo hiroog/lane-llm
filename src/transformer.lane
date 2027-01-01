@@ -1507,8 +1507,9 @@ fn transformer_batch_worker(raw_ctx: *u8, wid: u64) -> void {
     }
 
     // Precompute per-thread row ranges once outside the layer loop
-    // The AVX-512 batch kernel packs its input once per slice, so batches use one slice per thread there
-    let per_thread: u64 = select(bt > 1 && has_bf16_dot(), 1, SLICES_PER_THREAD);
+    // The AVX-512 batch kernel and the ARM64 integer kernels convert their input once per slice, so fewer slices are better there
+    let int_kernels: bool = has_int_kernel(WeightKind.GGUF_Q4_K, 256);
+    let per_thread: u64 = select(bt > 1 && (has_bf16_dot() || int_kernels), 1, select(int_kernels, 2, SLICES_PER_THREAD));
     let ns: u64 = select(nt > 1, nt * per_thread, 1);
     let q_proj_rows: u64 = select(c.has_gated_attn, c.q_dim * 2, c.q_dim);
     let qkv_tot: u64 = q_proj_rows + c.kv_dim + c.kv_dim;

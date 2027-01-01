@@ -85,18 +85,18 @@ The kernels are written in Lane too, and NVIDIA and AMD GPUs run the same source
 
 | Model (`Q4_K_M`) | GPU | 128-tok Prefill | 512-tok Prefill | 128-tok Decode | Decode at 2,048 tokens |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **Qwen3-4B** | RTX 5060 Ti 16 GB | **984 tok/s** | **1,343 tok/s** | **111 tok/s** | 95 tok/s |
-| **Qwen3-4B** | RTX 4060 Ti 16 GB | **927 tok/s** | **1,286 tok/s** | **86 tok/s** | 72 tok/s |
-| **Qwen3-8B** | RTX 5060 Ti 16 GB | **595 tok/s** | — | **63 tok/s** | — |
-| **Qwen3-8B** | RTX 4060 Ti 16 GB | **605 tok/s** | — | **49 tok/s** | — |
-| **Qwen3.5-0.8B** | RTX 5060 Ti 16 GB | **3,700 tok/s** | — | **345 tok/s** | — |
-| **Qwen3.5-0.8B** | RTX 4060 Ti 16 GB | **4,100 tok/s** | — | **300 tok/s** | — |
-| **Qwen3.5-2B** | RTX 5060 Ti 16 GB | **2,240 tok/s** | — | **198 tok/s** | — |
-| **Qwen3.5-2B** | RTX 4060 Ti 16 GB | **2,400 tok/s** | — | **158 tok/s** | — |
-| **Qwen3.5-4B** | RTX 5060 Ti 16 GB | **987 tok/s** | — | **104 tok/s** | — |
-| **Qwen3.5-4B** | RTX 4060 Ti 16 GB | **930 tok/s** | — | **79 tok/s** | — |
-| **Qwen3.5-9B** | RTX 5060 Ti 16 GB | **620 tok/s** | — | **60 tok/s** | — |
-| **Qwen3.5-9B** | RTX 4060 Ti 16 GB | **570 tok/s** | — | **45 tok/s** | — |
+| **Qwen3-4B** | RTX 5060 Ti 16 GB | **1,125 tok/s** | **1,490 tok/s** | **111 tok/s** | 95 tok/s |
+| **Qwen3-4B** | RTX 4060 Ti 16 GB | **1,190 tok/s** | **1,410 tok/s** | **86 tok/s** | 72 tok/s |
+| **Qwen3-8B** | RTX 5060 Ti 16 GB | **678 tok/s** | — | **63 tok/s** | — |
+| **Qwen3-8B** | RTX 4060 Ti 16 GB | **685 tok/s** | — | **49 tok/s** | — |
+| **Qwen3.5-0.8B** | RTX 5060 Ti 16 GB | **4,630 tok/s** | — | **345 tok/s** | — |
+| **Qwen3.5-0.8B** | RTX 4060 Ti 16 GB | **4,840 tok/s** | — | **300 tok/s** | — |
+| **Qwen3.5-2B** | RTX 5060 Ti 16 GB | **2,740 tok/s** | — | **198 tok/s** | — |
+| **Qwen3.5-2B** | RTX 4060 Ti 16 GB | **2,760 tok/s** | — | **158 tok/s** | — |
+| **Qwen3.5-4B** | RTX 5060 Ti 16 GB | **1,145 tok/s** | — | **104 tok/s** | — |
+| **Qwen3.5-4B** | RTX 4060 Ti 16 GB | **1,160 tok/s** | — | **79 tok/s** | — |
+| **Qwen3.5-9B** | RTX 5060 Ti 16 GB | **628 tok/s** | — | **60 tok/s** | — |
+| **Qwen3.5-9B** | RTX 4060 Ti 16 GB | **690 tok/s** | — | **45 tok/s** | — |
 
 For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 tok/s prefill and 23 tok/s decode.
 
@@ -119,14 +119,14 @@ For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 t
 
 | Model (`Q4_K_M`) | GPU | 128-tok Prefill | 540-tok Prefill | 2,200-tok Prefill | 128-tok Decode | Decode, CPU only |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen3-4B** | Radeon AI PRO R9700 32 GB | **1,300 tok/s** | **1,540 tok/s** | **1,580 tok/s** | **169 tok/s** | 19 tok/s (Ryzen 7 9700X) |
-| **Qwen3-4B** | Radeon 8060S (Ryzen AI Max+ 395) | **830 tok/s** | **820 tok/s** | **620 tok/s** | **71 tok/s** | 36 tok/s |
-| **Qwen3.5-0.8B** | Radeon 8060S (Ryzen AI Max+ 395) | **3,070 tok/s** | — | — | **262 tok/s** | — |
-| **Qwen4-35B-A3B** | Radeon AI PRO R9700 32 GB | **500 tok/s** | **1,130 tok/s** | **1,280 tok/s** | **94 tok/s** | — |
-| **Qwen4-35B-A3B** | Radeon 8060S (Ryzen AI Max+ 395) | **310 tok/s** | **440 tok/s** | **570 tok/s** | **45 tok/s** | 26 tok/s |
+| **Qwen3-4B** | Radeon AI PRO R9700 32 GB | **1,500 tok/s** | **1,800 tok/s** | **1,870 tok/s** | **169 tok/s** | 19 tok/s (Ryzen 7 9700X) |
+| **Qwen3-4B** | Radeon 8060S (Ryzen AI Max+ 395) | **1,000 tok/s** | **970 tok/s** | **900 tok/s** | **71 tok/s** | 36 tok/s |
+| **Qwen3.5-0.8B** | Radeon 8060S (Ryzen AI Max+ 395) | **4,140 tok/s** | **4,600 tok/s** | **4,900 tok/s** | **262 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon AI PRO R9700 32 GB | **600 tok/s** | **1,320 tok/s** | **1,620 tok/s** | **107 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon 8060S (Ryzen AI Max+ 395) | **370 tok/s** | **700 tok/s** | **780 tok/s** | **48 tok/s** | 26 tok/s |
 
 - Both GPUs hold Qwen4-35B completely: it takes 23.8 GB, without the n-gram embedding table. The Radeon 8060S is built into the CPU and uses the main memory (128 GB in this PC).
-- The speeds come from `--bench`, the longer prompts from single questions. The kernels are the ones tuned for NVIDIA; nothing is tuned for AMD yet.
+- The speeds come from `--bench`, the longer prompts from single questions. NVIDIA and AMD GPUs run the same kernels; no kernel is specific to one of them.
 - Checked with `tests/gpu_check.lane`: the logits differ from the CPU engine by less than 0.0001.
 - Linux setup: install `hip-runtime-amd` from AMD's apt repository (tested with ROCm 7.2.4) and add your user to the `render` group.
 - Not tested: other AMD GPUs, and Qwen3.6 on AMD.

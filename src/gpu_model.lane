@@ -833,6 +833,7 @@ fn gpu_attention_layer(m: *GpuModel, c: *const ModelConfig, l: *const GpuLayer, 
     arg_u32(&a, q_stride);
     arg_u32(&a, c.rope_dim);
     arg_u32(&a, pos0);
+    arg_u32(&a, c.max_seq);
     arg_f32(&a, c.rms_eps);
     gpu_run(m, m.fn_qk_rope, &a, bt, c.n_heads + c.n_kv_heads, c.head_dim, 1);
 
@@ -847,6 +848,7 @@ fn gpu_attention_layer(m: *GpuModel, c: *const ModelConfig, l: *const GpuLayer, 
     arg_u32(&a, pos0);
     arg_u32(&a, bt);
     arg_u32(&a, q_stride);
+    arg_u32(&a, c.max_seq);
     let query_groups: u64 = (bt * c.n_heads / c.n_kv_heads + 7) / 8;
     gpu_run(m, m.fn_attention, &a, select(bt == 1, GPU_ATT_SEGMENTS, query_groups), c.n_kv_heads, 256, 1);
 

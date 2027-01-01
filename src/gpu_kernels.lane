@@ -441,6 +441,9 @@ fn gemv_any(
 // ==================== Y = X * W^T for a batch of tokens ====================
 // The work-items form a grid; each keeps 8 rows x 8 tokens of Y in registers. Every step decodes the
 // next 32 columns of W into shared memory once and reuses them for all GEMM_TOKENS tokens.
+// On AMD, reading shared memory limits the speed. It has 32 banks of 4 bytes, and two different addresses in the same
+// bank have to wait for each other (several work-items may read the same address at once). Half of the work-items
+// therefore read the two halves of their 8 values in swapped order (`flip`), which keeps all banks busy.
 
 const GEMM_GRID: u64 = GEMM_TOKENS / 8;
 const GEMM_ITEMS: u64 = (GEMM_ROWS / 8) * GEMM_GRID;
@@ -480,26 +483,96 @@ struct Batch {
 }
 
 @inline(always)
-fn put(y: *f32, b: *const Batch, i: u64, v: f32, use_list: u32) -> void {
+fn put(p: *f32, t: *const Target, r: u64, v: f32, add: bool) -> void {
+    if t.row0 + r >= t.rows { return; }
+    if add { *p = *p + v; } else { *p = v; }
+}
+
+// Result for row r and token j of a work-item, where c [8 rows][8 tokens] has the order of load_flipped
+@inline(always)
+fn unflip(c: *const f32, r: u64, j: u64, flip: u64) -> f32 {
+    return select(flip == 0, c[r * 8 + j], c[(r ^ 4) * 8 + (j ^ 4)]);
+}
+
+// Writes rows r .. r + 7 of token j of a work-item; i is the token's place in the batch
+@inline(always)
+fn put_token(t: *const Target, b: *const Batch, r: u64, i: u64, c: *const f32, j: u64, flip: u64, use_list: u32) -> void {
     if i >= b.end { return; }
     var row: u64 = i;
     if use_list == LIST_Y { row = cast(b.list[i], u64); }
-    let p: *f32 = ptr_add(y, row * b.stride);
-    if b.add_to_y != 0 { *p = *p + v; } else { *p = v; }
+    let p: *f32 = ptr_add(t.y, row * b.stride + r);
+    let add: bool = b.add_to_y != 0;
+    var v: f32x8 = [
+        unflip(c, 0, j, flip), unflip(c, 1, j, flip), unflip(c, 2, j, flip), unflip(c, 3, j, flip),
+        unflip(c, 4, j, flip), unflip(c, 5, j, flip), unflip(c, 6, j, flip), unflip(c, 7, j, flip),
+    ];
+    if (t.rows & 7) == 0 && (b.stride & 7) == 0 {
+        if t.row0 + r >= t.rows { return; }
+        if add { v = v + load_aligned(f32x8, p); }
+        store_aligned(p, v);
+        return;
+    }
+    put(ptr_add(p, 0), t, r + 0, extract(v, 0), add);
+    put(ptr_add(p, 1), t, r + 1, extract(v, 1), add);
+    put(ptr_add(p, 2), t, r + 2, extract(v, 2), add);
+    put(ptr_add(p, 3), t, r + 3, extract(v, 3), add);
+    put(ptr_add(p, 4), t, r + 4, extract(v, 4), add);
+    put(ptr_add(p, 5), t, r + 5, extract(v, 5), add);
+    put(ptr_add(p, 6), t, r + 6, extract(v, 6), add);
+    put(ptr_add(p, 7), t, r + 7, extract(v, 7), add);
+}
+
+// 8 values from shared memory; flip = 4: the last four come first
+@inline(always)
+fn load_flipped(p: *const f32, flip: u64) -> f32x8 {
+    let a: f32x4 = load_aligned(f32x4, ptr_add(p, flip));
+    let b: f32x4 = load_aligned(f32x4, ptr_add(p, flip ^ 4));
+    return [
+        extract(a, 0), extract(a, 1), extract(a, 2), extract(a, 3),
+        extract(b, 0), extract(b, 1), extract(b, 2), extract(b, 3),
+    ];
 }
 
 @inline(always)
-fn put_row(t: *const Target, b: *const Batch, r: u64, i: u64, v: f32x8, use_list: u32) -> void {
-    if t.row0 + r >= t.rows { return; }
-    let y: *f32 = ptr_add(t.y, r);
-    put(y, b, i + 0, extract(v, 0), use_list);
-    put(y, b, i + 1, extract(v, 1), use_list);
-    put(y, b, i + 2, extract(v, 2), use_list);
-    put(y, b, i + 3, extract(v, 3), use_list);
-    put(y, b, i + 4, extract(v, 4), use_list);
-    put(y, b, i + 5, extract(v, 5), use_list);
-    put(y, b, i + 6, extract(v, 6), use_list);
-    put(y, b, i + 7, extract(v, 7), use_list);
+fn clear8(c: *f32) -> void {
+    c[0] = 0.0; c[1] = 0.0; c[2] = 0.0; c[3] = 0.0;
+    c[4] = 0.0; c[5] = 0.0; c[6] = 0.0; c[7] = 0.0;
+}
+
+@inline(always)
+fn scale8(c: *f32, by: f32) -> void {
+    c[0] = c[0] * by; c[1] = c[1] * by; c[2] = c[2] * by; c[3] = c[3] * by;
+    c[4] = c[4] * by; c[5] = c[5] * by; c[6] = c[6] * by; c[7] = c[7] * by;
+}
+
+// Two rows of c += w * x. In this order AMD GPUs can run the operations in pairs.
+@inline(always)
+fn add_rows2(c: *f32, w0: f32, w1: f32, x: f32x8) -> void {
+    c[0] = fma(w0, extract(x, 0), c[0]);
+    c[9] = fma(w1, extract(x, 1), c[9]);
+    c[1] = fma(w0, extract(x, 1), c[1]);
+    c[8] = fma(w1, extract(x, 0), c[8]);
+    c[2] = fma(w0, extract(x, 2), c[2]);
+    c[11] = fma(w1, extract(x, 3), c[11]);
+    c[3] = fma(w0, extract(x, 3), c[3]);
+    c[10] = fma(w1, extract(x, 2), c[10]);
+    c[4] = fma(w0, extract(x, 4), c[4]);
+    c[13] = fma(w1, extract(x, 5), c[13]);
+    c[5] = fma(w0, extract(x, 5), c[5]);
+    c[12] = fma(w1, extract(x, 4), c[12]);
+    c[6] = fma(w0, extract(x, 6), c[6]);
+    c[15] = fma(w1, extract(x, 7), c[15]);
+    c[7] = fma(w0, extract(x, 7), c[7]);
+    c[14] = fma(w1, extract(x, 6), c[14]);
+}
+
+// c [8 rows][8 tokens] += w * x for one column
+@inline(always)
+fn add_column(c: *f32, w: f32x8, x: f32x8) -> void {
+    add_rows2(ptr_add(c, 0), extract(w, 0), extract(w, 1), x);
+    add_rows2(ptr_add(c, 16), extract(w, 2), extract(w, 3), x);
+    add_rows2(ptr_add(c, 32), extract(w, 4), extract(w, 5), x);
+    add_rows2(ptr_add(c, 48), extract(w, 6), extract(w, 7), x);
 }
 
 @inline(always)
@@ -513,15 +586,17 @@ fn gemm_group(tg: *const Target, b: *const Batch, n_sb: u64, use_list: u32, kind
     let id: u64 = cast(gpu_local_id(0), u64);
     let r8: u64 = (id / GEMM_GRID) * 8;
     let t8: u64 = (id % GEMM_GRID) * 8;
+    let flip: u64 = id & 4;
 
-    var c0: f32x8 = splat(f32x8, 0.0);
-    var c1: f32x8 = splat(f32x8, 0.0);
-    var c2: f32x8 = splat(f32x8, 0.0);
-    var c3: f32x8 = splat(f32x8, 0.0);
-    var c4: f32x8 = splat(f32x8, 0.0);
-    var c5: f32x8 = splat(f32x8, 0.0);
-    var c6: f32x8 = splat(f32x8, 0.0);
-    var c7: f32x8 = splat(f32x8, 0.0);
+    var c: [f32; 64]; // in registers, because every index is a constant
+    clear8(&c[0]);
+    clear8(&c[8]);
+    clear8(&c[16]);
+    clear8(&c[24]);
+    clear8(&c[32]);
+    clear8(&c[40]);
+    clear8(&c[48]);
+    clear8(&c[56]);
 
     var k0: u64 = 0;
     while k0 < cols {
@@ -573,31 +648,36 @@ fn gemm_group(tg: *const Target, b: *const Batch, n_sb: u64, use_list: u32, kind
         if b.first + t8 < b.end {
             var i: u64 = 0;
             while i < 32 {
-                let wv: f32x8 = load_aligned(f32x8, ptr_add(sw, i * GEMM_ROWS + r8));
-                let xv: f32x8 = load_aligned(f32x8, ptr_add(sx, i * GEMM_TOKENS + t8));
-                c0 = fma(splat(f32x8, extract(wv, 0)), xv, c0);
-                c1 = fma(splat(f32x8, extract(wv, 1)), xv, c1);
-                c2 = fma(splat(f32x8, extract(wv, 2)), xv, c2);
-                c3 = fma(splat(f32x8, extract(wv, 3)), xv, c3);
-                c4 = fma(splat(f32x8, extract(wv, 4)), xv, c4);
-                c5 = fma(splat(f32x8, extract(wv, 5)), xv, c5);
-                c6 = fma(splat(f32x8, extract(wv, 6)), xv, c6);
-                c7 = fma(splat(f32x8, extract(wv, 7)), xv, c7);
-                i += 1;
+                // Four columns at once, so that the next loads start before the results of the first are needed
+                let wp: *const f32 = ptr_add(sw, i * GEMM_ROWS + r8);
+                let xp: *const f32 = ptr_add(sx, i * GEMM_TOKENS + t8);
+                let w0: f32x8 = load_flipped(wp, flip);
+                let x0: f32x8 = load_flipped(xp, flip);
+                let w1: f32x8 = load_flipped(ptr_add(wp, GEMM_ROWS), flip);
+                let x1: f32x8 = load_flipped(ptr_add(xp, GEMM_TOKENS), flip);
+                let w2: f32x8 = load_flipped(ptr_add(wp, GEMM_ROWS * 2), flip);
+                let x2: f32x8 = load_flipped(ptr_add(xp, GEMM_TOKENS * 2), flip);
+                let w3: f32x8 = load_flipped(ptr_add(wp, GEMM_ROWS * 3), flip);
+                let x3: f32x8 = load_flipped(ptr_add(xp, GEMM_TOKENS * 3), flip);
+                add_column(&c[0], w0, x0);
+                add_column(&c[0], w1, x1);
+                add_column(&c[0], w2, x2);
+                add_column(&c[0], w3, x3);
+                i += 4;
             }
         }
         gpu_barrier();
         k0 += 32;
     }
 
-    put_row(tg, b, r8 + 0, b.first + t8, c0, use_list);
-    put_row(tg, b, r8 + 1, b.first + t8, c1, use_list);
-    put_row(tg, b, r8 + 2, b.first + t8, c2, use_list);
-    put_row(tg, b, r8 + 3, b.first + t8, c3, use_list);
-    put_row(tg, b, r8 + 4, b.first + t8, c4, use_list);
-    put_row(tg, b, r8 + 5, b.first + t8, c5, use_list);
-    put_row(tg, b, r8 + 6, b.first + t8, c6, use_list);
-    put_row(tg, b, r8 + 7, b.first + t8, c7, use_list);
+    put_token(tg, b, r8, b.first + t8 + 0, &c[0], 0, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 1, &c[0], 1, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 2, &c[0], 2, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 3, &c[0], 3, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 4, &c[0], 4, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 5, &c[0], 5, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 6, &c[0], 6, flip, use_list);
+    put_token(tg, b, r8, b.first + t8 + 7, &c[0], 7, flip, use_list);
 }
 
 @kernel
@@ -622,21 +702,44 @@ fn gemm(
 
 // ==================== Norms, RoPE, attention, SwiGLU ====================
 
-// Sum over the work-items of a group of up to 256
+// Sums over the work-items of a group of up to 256 (a multiple of 16), in two steps: 16 values per work-item, then the rest
 @inline(always)
 fn group_sum(part: f32) -> f32 {
-    let sums: *f32 = gpu_shared([f32; 256]);
+    let sums: *f32 = gpu_shared([f32; 272]);
     let id: u64 = cast(gpu_local_id(0), u64);
+    let n: u64 = cast(gpu_local_size(0), u64) / 16;
     sums[id] = part;
+    gpu_barrier();
+    if id < n {
+        let a: f32x4 = load_aligned(f32x4, ptr_add(sums, id * 16)) + load_aligned(f32x4, ptr_add(sums, id * 16 + 4));
+        sums[256 + id] = hsum(a + load_aligned(f32x4, ptr_add(sums, id * 16 + 8)) + load_aligned(f32x4, ptr_add(sums, id * 16 + 12)));
+    }
     gpu_barrier();
     var total: f32 = 0.0;
     var i: u64 = 0;
-    while i < cast(gpu_local_size(0), u64) {
-        let v: f32x4 = load_aligned(f32x4, ptr_add(sums, i));
-        total = total + extract(v, 0) + extract(v, 1) + extract(v, 2) + extract(v, 3);
-        i += 4;
-    }
+    while i < n { total = total + sums[256 + i]; i += 1; }
     gpu_barrier(); // the caller may use `sums` again
+    return total;
+}
+
+// group_sum for four values at once, in a group of 256
+@inline(always)
+fn group_sum4(part: f32x4) -> f32x4 {
+    let sums: *f32 = gpu_shared([f32; 1088]);
+    let id: u64 = cast(gpu_local_id(0), u64);
+    store_aligned(ptr_add(sums, id * 4), part);
+    gpu_barrier();
+    var total: f32x4 = splat(f32x4, 0.0);
+    var i: u64 = 0;
+    if id < 16 {
+        while i < 16 { total = total + load_aligned(f32x4, ptr_add(sums, (id * 16 + i) * 4)); i += 1; }
+        store_aligned(ptr_add(sums, (256 + id) * 4), total);
+    }
+    gpu_barrier();
+    total = splat(f32x4, 0.0);
+    i = 0;
+    while i < 16 { total = total + load_aligned(f32x4, ptr_add(sums, (256 + i) * 4)); i += 1; }
+    gpu_barrier();
     return total;
 }
 
@@ -667,14 +770,15 @@ fn rmsnorm(x: *const f32, w: *const f32, y: *f32, dim: u32, eps: f32, streams: u
 }
 
 // QK-norm + RoPE. Group (token, head) of head_dim: heads 0..n_heads-1 update q in place (heads are q_stride apart),
-// the following n_kv_heads normalize k and append it together with v to this layer's KV cache.
+// the following n_kv_heads normalize k and append it together with v to this layer's KV cache [n_kv_heads][max_seq][head_dim].
+// (With the positions first, the values of one head would lie far apart: attention was 4 times slower on a Radeon 8060S.)
 // Only the first rope_dim elements of a head are rotated.
 @kernel
 fn qk_rope(
     q: *f32, k: *const f32, v: *const f32,
     q_norm: *const f32, k_norm: *const f32, cos_tab: *const f32, sin_tab: *const f32,
     k_cache: *f32, v_cache: *f32,
-    n_heads: u32, n_kv_heads: u32, q_stride: u32, rope_dim: u32, pos0: u32, eps: f32,
+    n_heads: u32, n_kv_heads: u32, q_stride: u32, rope_dim: u32, pos0: u32, max_seq: u32, eps: f32,
 ) -> void {
     let rot: *f32 = gpu_shared([f32; 256]);
     let head_dim: u64 = cast(gpu_local_size(0), u64);
@@ -686,7 +790,7 @@ fn qk_rope(
     let q_off: u64 = (tok * cast(n_heads, u64) + cast(h, u64)) * cast(q_stride, u64) + id;
     let kh: u64 = cast(h - n_heads, u64);
     let kv_off: u64 = (tok * cast(n_kv_heads, u64) + kh) * head_dim + id;
-    let cache_off: u64 = (pos * cast(n_kv_heads, u64) + kh) * head_dim + id;
+    let cache_off: u64 = (kh * cast(max_seq, u64) + pos) * head_dim + id;
 
     var e: f32 = 0.0;
     if is_q { e = q[q_off]; } else { e = k[kv_off]; }
@@ -792,7 +896,7 @@ fn attention_out(
 @fastmath
 fn attention(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *f32, state: *f32,
-    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride32: u32, head_dim: u64,
+    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride32: u32, max_seq: u32, head_dim: u64,
 ) -> void {
     let qs: *f32 = gpu_shared([f32; 2048]);     // [head_dim][8]
     let scores: *f32 = gpu_shared([f32; 4096]); // [SCORE_CHUNK][8]
@@ -804,9 +908,9 @@ fn attention(
     let segment: u64 = select(split, cast(gpu_group_id(0), u64), 0);
     let q0: u32 = select(split, cast(0, u32), gpu_group_id(0) * 8);
     let n_q: u32 = min(bt * per_kv - q0, 8);
-    let kv_dim: u64 = cast(n_kv_heads, u64) * head_dim;
-    let kh: *const f32 = ptr_add(k_cache, cast(kv_h, u64) * head_dim);
-    let vh: *const f32 = ptr_add(v_cache, cast(kv_h, u64) * head_dim);
+    let head_off: u64 = cast(kv_h, u64) * cast(max_seq, u64) * head_dim;
+    let kh: *const f32 = ptr_add(k_cache, head_off);
+    let vh: *const f32 = ptr_add(v_cache, head_off);
     let q_stride: u64 = cast(q_stride32, u64);
     let col: u64 = id % (head_dim / 8);   // values: a grid of (8 output elements) x (every `lanes`-th position)
     let lane: u64 = id / (head_dim / 8);
@@ -832,14 +936,15 @@ fn attention(
     ];
     var len: u64 = cast(pos0 + (q0 + n_q - 1) / per_kv + 1, u64);
 
-    var a0: f32x8 = splat(f32x8, 0.0);
-    var a1: f32x8 = splat(f32x8, 0.0);
-    var a2: f32x8 = splat(f32x8, 0.0);
-    var a3: f32x8 = splat(f32x8, 0.0);
-    var a4: f32x8 = splat(f32x8, 0.0);
-    var a5: f32x8 = splat(f32x8, 0.0);
-    var a6: f32x8 = splat(f32x8, 0.0);
-    var a7: f32x8 = splat(f32x8, 0.0);
+    var a: [f32; 64]; // [query][8 output elements]
+    clear8(&a[0]);
+    clear8(&a[8]);
+    clear8(&a[16]);
+    clear8(&a[24]);
+    clear8(&a[32]);
+    clear8(&a[40]);
+    clear8(&a[48]);
+    clear8(&a[56]);
     var weight: f32x8 = splat(f32x8, 0.0);
     var top: f32x8 = splat(f32x8, -1.0e30);
     var t0: u64 = 0;
@@ -852,7 +957,7 @@ fn attention(
         var my_top: f32x8 = splat(f32x8, -1.0e30);
         var t: u64 = id;
         while t < n {
-            let kp: *const f32 = ptr_add(kh, (t0 + t) * kv_dim);
+            let kp: *const f32 = ptr_add(kh, (t0 + t) * head_dim);
             var s: f32x8 = splat(f32x8, 0.0);
             var d: u64 = 0;
             while d < head_dim {
@@ -878,14 +983,14 @@ fn attention(
         let rescale: f32x8 = exp8(top - new_top);
         top = new_top;
         weight = weight * rescale;
-        a0 = a0 * splat(f32x8, extract(rescale, 0));
-        a1 = a1 * splat(f32x8, extract(rescale, 1));
-        a2 = a2 * splat(f32x8, extract(rescale, 2));
-        a3 = a3 * splat(f32x8, extract(rescale, 3));
-        a4 = a4 * splat(f32x8, extract(rescale, 4));
-        a5 = a5 * splat(f32x8, extract(rescale, 5));
-        a6 = a6 * splat(f32x8, extract(rescale, 6));
-        a7 = a7 * splat(f32x8, extract(rescale, 7));
+        scale8(&a[0], extract(rescale, 0));
+        scale8(&a[8], extract(rescale, 1));
+        scale8(&a[16], extract(rescale, 2));
+        scale8(&a[24], extract(rescale, 3));
+        scale8(&a[32], extract(rescale, 4));
+        scale8(&a[40], extract(rescale, 5));
+        scale8(&a[48], extract(rescale, 6));
+        scale8(&a[56], extract(rescale, 7));
 
         t = id;
         while t < n {
@@ -899,15 +1004,7 @@ fn attention(
         t = lane;
         while t < n {
             let e: f32x8 = load_aligned(f32x8, ptr_add(scores, t * 8));
-            let v: f32x8 = load_aligned(f32x8, ptr_add(vh, (t0 + t) * kv_dim + col * 8));
-            a0 = fma(splat(f32x8, extract(e, 0)), v, a0);
-            a1 = fma(splat(f32x8, extract(e, 1)), v, a1);
-            a2 = fma(splat(f32x8, extract(e, 2)), v, a2);
-            a3 = fma(splat(f32x8, extract(e, 3)), v, a3);
-            a4 = fma(splat(f32x8, extract(e, 4)), v, a4);
-            a5 = fma(splat(f32x8, extract(e, 5)), v, a5);
-            a6 = fma(splat(f32x8, extract(e, 6)), v, a6);
-            a7 = fma(splat(f32x8, extract(e, 7)), v, a7);
+            add_column(&a[0], e, load_aligned(f32x8, ptr_add(vh, (t0 + t) * head_dim + col * 8)));
             t += lanes;
         }
         gpu_barrier();
@@ -930,30 +1027,30 @@ fn attention(
         inv = inv / weight;
     }
     let dst: *f32 = ptr_add(out, segment * cast(n_heads, u64) * head_dim);
-    attention_out(tmp, id, q0 + 0, 0 < n_q, a0, extract(inv, 0), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 1, 1 < n_q, a1, extract(inv, 1), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 2, 2 < n_q, a2, extract(inv, 2), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 3, 3 < n_q, a3, extract(inv, 3), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 4, 4 < n_q, a4, extract(inv, 4), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 5, 5 < n_q, a5, extract(inv, 5), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 6, 6 < n_q, a6, extract(inv, 6), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
-    attention_out(tmp, id, q0 + 7, 7 < n_q, a7, extract(inv, 7), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 0, 0 < n_q, load_aligned(f32x8, &a[0]), extract(inv, 0), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 1, 1 < n_q, load_aligned(f32x8, &a[8]), extract(inv, 1), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 2, 2 < n_q, load_aligned(f32x8, &a[16]), extract(inv, 2), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 3, 3 < n_q, load_aligned(f32x8, &a[24]), extract(inv, 3), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 4, 4 < n_q, load_aligned(f32x8, &a[32]), extract(inv, 4), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 5, 5 < n_q, load_aligned(f32x8, &a[40]), extract(inv, 5), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 6, 6 < n_q, load_aligned(f32x8, &a[48]), extract(inv, 6), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
+    attention_out(tmp, id, q0 + 7, 7 < n_q, load_aligned(f32x8, &a[56]), extract(inv, 7), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
 }
 
 @kernel
 fn attention_128(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *f32, state: *f32,
-    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32,
+    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32, max_seq: u32,
 ) -> void {
-    attention(q, k_cache, v_cache, out, state, n_heads, n_kv_heads, pos0, bt, q_stride, 128);
+    attention(q, k_cache, v_cache, out, state, n_heads, n_kv_heads, pos0, bt, q_stride, max_seq, 128);
 }
 
 @kernel
 fn attention_256(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *f32, state: *f32,
-    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32,
+    n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32, max_seq: u32,
 ) -> void {
-    attention(q, k_cache, v_cache, out, state, n_heads, n_kv_heads, pos0, bt, q_stride, 256);
+    attention(q, k_cache, v_cache, out, state, n_heads, n_kv_heads, pos0, bt, q_stride, max_seq, 256);
 }
 
 // Batches only: g = silu(g) * u
@@ -1142,6 +1239,12 @@ fn deltanet(
 // ==================== Mixture of experts (Qwen3.6) ====================
 // The experts of a layer are one matrix: rows e * rows .. (e + 1) * rows - 1 belong to expert e.
 
+// 1 if logit v of expert i ranks before `mine` of expert id
+@inline(always)
+fn goes_first(v: f32, i: u32, mine: f32, id: u32) -> u32 {
+    return select(v > mine || (v == mine && i < id), 1, 0);
+}
+
 // One group of 256 per token: writes the k experts with the largest router logits to ids (largest first) and their
 // softmax weights, rescaled to sum up to 1, to weights. The logit after the last expert belongs to the shared expert:
 // its sigmoid scales that expert's `up` values. n_experts <= 256.
@@ -1160,11 +1263,12 @@ fn moe_route(
     var top: f32 = mine;
     var rank: u32 = 0;
     var i: u32 = 0;
-    while i < n_experts {
-        let v: f32 = all[i];
-        top = max(top, v);
-        if v > mine || (v == mine && i < id) { rank += 1; }
-        i += 1;
+    while i < 256 {
+        let v: f32x4 = load_aligned(f32x4, ptr_add(all, cast(i, u64)));
+        rank += goes_first(extract(v, 0), i, mine, id) + goes_first(extract(v, 1), i + 1, mine, id)
+            + goes_first(extract(v, 2), i + 2, mine, id) + goes_first(extract(v, 3), i + 3, mine, id);
+        top = max(top, max(max(extract(v, 0), extract(v, 1)), max(extract(v, 2), extract(v, 3))));
+        i += 4;
     }
     gpu_barrier();
     let chosen: bool = id < n_experts && rank < k;
@@ -1311,6 +1415,25 @@ fn hc_low(low: *const f32, y: *f32, rank: u32, bt: u32) -> void {
     if i < rank * bt { y[i] = silu(low[i / rank * (rank + cast(HC_STREAMS, u32)) + i % rank] * 0.25); }
 }
 
+// Sum of the squares of this work-item's values in a vector of n
+@inline(always)
+fn squares8(x: *const f32, first: u64, n: u64) -> f32 {
+    var sum: f32x8 = splat(f32x8, 0.0);
+    var i: u64 = first;
+    while i < n {
+        let v: f32x8 = load_aligned(f32x8, ptr_add(x, i));
+        sum = fma(v, v, sum);
+        i += 2048;
+    }
+    return hsum(sum);
+}
+
+// 8 values of one stream: x * inv * norm * sigmoid(gate)
+@inline(always)
+fn gated8(x: *const f32, norm: *const f32, gate: *const f32, inv: f32) -> f32x8 {
+    return load_aligned(f32x8, x) * splat(f32x8, inv) * load_aligned(f32x8, norm) * sigmoid8(load_aligned(f32x8, gate));
+}
+
 // One group of 256 per token
 @kernel
 @fastmath
@@ -1320,26 +1443,27 @@ fn hc_mix(x: *const f32, norm: *const f32, gate: *const f32, mixed: *f32, dim: u
     let first: u64 = cast(gpu_local_id(0), u64) * 8;
     let xs: *const f32 = ptr_add(x, off * HC_STREAMS);
     let gs: *const f32 = ptr_add(gate, off * HC_STREAMS);
-    var s: u64 = 0;
-    while s < HC_STREAMS {
-        let xp: *const f32 = ptr_add(xs, s * n);
-        var sum: f32x8 = splat(f32x8, 0.0);
-        var i: u64 = first;
-        while i < n {
-            let v: f32x8 = load_aligned(f32x8, ptr_add(xp, i));
-            sum = fma(v, v, sum);
-            i += 2048;
-        }
-        let inv: f32x8 = splat(f32x8, group_inv_rms(hsum(sum), cast(dim, f32), eps) * 0.25);
-        i = first;
-        while i < n {
-            let v: f32x8 = load_aligned(f32x8, ptr_add(xp, i)) * inv * load_aligned(f32x8, ptr_add(norm, s * n + i))
-                * sigmoid8(load_aligned(f32x8, ptr_add(gs, s * n + i)));
-            if s == 0 { store_aligned(ptr_add(mixed, off + i), v); }
-            else { store_aligned(ptr_add(mixed, off + i), load_aligned(f32x8, ptr_add(mixed, off + i)) + v); }
-            i += 2048;
-        }
-        s += 1;
+    let mine: f32x4 = [
+        squares8(xs, first, n), squares8(ptr_add(xs, n), first, n),
+        squares8(ptr_add(xs, n * 2), first, n), squares8(ptr_add(xs, n * 3), first, n),
+    ];
+    let sums: f32x4 = group_sum4(mine);
+    let size: f32 = cast(dim, f32);
+    let inv0: f32 = 0.25 / sqrt(extract(sums, 0) / size + eps);
+    let inv1: f32 = 0.25 / sqrt(extract(sums, 1) / size + eps);
+    let inv2: f32 = 0.25 / sqrt(extract(sums, 2) / size + eps);
+    let inv3: f32 = 0.25 / sqrt(extract(sums, 3) / size + eps);
+    var i: u64 = first;
+    while i < n {
+        let j: u64 = i + n;
+        let k: u64 = i + n * 2;
+        let l: u64 = i + n * 3;
+        store_aligned(ptr_add(mixed, off + i),
+            gated8(ptr_add(xs, i), ptr_add(norm, i), ptr_add(gs, i), inv0)
+            + gated8(ptr_add(xs, j), ptr_add(norm, j), ptr_add(gs, j), inv1)
+            + gated8(ptr_add(xs, k), ptr_add(norm, k), ptr_add(gs, k), inv2)
+            + gated8(ptr_add(xs, l), ptr_add(norm, l), ptr_add(gs, l), inv3));
+        i += 2048;
     }
 }
 

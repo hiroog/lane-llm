@@ -119,11 +119,11 @@ For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 t
 
 | Model (`Q4_K_M`) | GPU | 128-tok Prefill | 540-tok Prefill | 2,200-tok Prefill | 128-tok Decode | Decode, CPU only |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen3-4B** | Radeon AI PRO R9700 32 GB | **1,500 tok/s** | **1,800 tok/s** | **1,870 tok/s** | **169 tok/s** | 19 tok/s (Ryzen 7 9700X) |
-| **Qwen3-4B** | Radeon 8060S (Ryzen AI Max+ 395) | **1,000 tok/s** | **970 tok/s** | **900 tok/s** | **71 tok/s** | 36 tok/s |
-| **Qwen3.5-0.8B** | Radeon 8060S (Ryzen AI Max+ 395) | **4,140 tok/s** | **4,600 tok/s** | **4,900 tok/s** | **262 tok/s** | — |
-| **Qwen4-35B-A3B** | Radeon AI PRO R9700 32 GB | **600 tok/s** | **1,320 tok/s** | **1,620 tok/s** | **107 tok/s** | — |
-| **Qwen4-35B-A3B** | Radeon 8060S (Ryzen AI Max+ 395) | **370 tok/s** | **700 tok/s** | **780 tok/s** | **48 tok/s** | 26 tok/s |
+| **Qwen3-4B** | Radeon AI PRO R9700 32 GB | **1,620 tok/s** | **1,900 tok/s** | **1,940 tok/s** | **169 tok/s** | 19 tok/s (Ryzen 7 9700X) |
+| **Qwen3-4B** | Radeon 8060S (Ryzen AI Max+ 395) | **1,030 tok/s** | **990 tok/s** | **910 tok/s** | **71 tok/s** | 36 tok/s |
+| **Qwen3.5-0.8B** | Radeon 8060S (Ryzen AI Max+ 395) | **4,550 tok/s** | **5,100 tok/s** | **5,400 tok/s** | **262 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon AI PRO R9700 32 GB | **620 tok/s** | **1,370 tok/s** | **1,700 tok/s** | **107 tok/s** | — |
+| **Qwen4-35B-A3B** | Radeon 8060S (Ryzen AI Max+ 395) | **375 tok/s** | **710 tok/s** | **805 tok/s** | **48 tok/s** | 26 tok/s |
 
 - Both GPUs hold Qwen4-35B completely: it takes 23.8 GB, without the n-gram embedding table. The Radeon 8060S is built into the CPU and uses the main memory (128 GB in this PC).
 - The speeds come from `--bench`, the longer prompts from single questions. NVIDIA and AMD GPUs run the same kernels; no kernel is specific to one of them.
@@ -210,7 +210,7 @@ python3 ../lane/bin/lane build ../lane/lanec/main.lane -o bin/lanec
 ./bin/lanec build src/main.lane --std-dir ../lane/std --march native -o bin/lane-llm
 ./bin/lane-llm --gguf ./models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mtp --threads 16 --serve --port 8080   # --threads = physical cores
 
-# Optional: kernels for --gpu, kept next to the executable. The first is for NVIDIA, the second for AMD
+# Optional: kernels for --gpu, kept next to the executable (needs lanec from hiroog/lane#16 or later). The first is for NVIDIA, the second for AMD
 ./bin/lanec build src/gpu_kernels.lane --std-dir ../lane/std --target nvptx64-nvidia-cuda -o bin/lane-llm-gpu.ptx
 ./bin/lanec build src/gpu_kernels.lane --std-dir ../lane/std --target amdgcn-amd-amdhsa -o bin/lane-llm-gpu.ll
 ```

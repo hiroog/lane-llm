@@ -127,8 +127,10 @@ For comparison, the Core i7-13700 next to the RTX 5060 Ti runs Qwen3-4B at 115 t
 
 - Both GPUs hold Qwen4-35B completely: it takes 23.8 GB, without the n-gram embedding table. The Radeon 8060S is built into the CPU and uses the main memory (128 GB in this PC).
 - The speeds come from `--bench`, the longer prompts from single questions. NVIDIA and AMD GPUs run the same kernels; no kernel is specific to one of them.
-- Checked with `tests/gpu_check.lane`: the logits differ from the CPU engine by less than 0.0001.
+- Checked with `tests/gpu_check.lane`: the logits differ from the CPU engine by less than 0.0001. On Qwen4-35B, a batch of 700 tokens gives up to 0.007 instead, because rounding can decide between two experts with almost the same score.
 - Linux setup: install `hip-runtime-amd` from AMD's apt repository (tested with ROCm 7.2.4) and add your user to the `render` group.
+- The small RDNA 2 GPU inside the Ryzen 7 9700X works too, but it is slower than the CPU around it: Qwen3.5-0.8B decodes at 31 tok/s, the CPU at 90 tok/s.
+- `--gpu` uses the first GPU. To pick another AMD GPU, set `HIP_VISIBLE_DEVICES` to its number, for example `1`.
 - Not tested: other AMD GPUs, and Qwen3.6 on AMD.
 
 #### Notes

@@ -401,7 +401,7 @@ fn gemv_body(
 
 // hc: also the inputs INPUT_STREAMS and INPUT_SILU of hyper-connections.
 // Several versions, because the code for other formats and inputs slows down a matrix even when it does not run
-@kernel
+@kernel(512)
 fn gemv(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
@@ -410,7 +410,7 @@ fn gemv(
     gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, part_dim, USED_Q4_Q6, false);
 }
 
-@kernel
+@kernel(512)
 fn gemv_kquant(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
@@ -419,7 +419,7 @@ fn gemv_kquant(
     gemv_body(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, kinds, x, x2, input, eps, add_to_y, rounds, part_dim, USED_Q4_Q5_Q6 | (1 << W_F32), false);
 }
 
-@kernel
+@kernel(512)
 fn gemv_q8(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
@@ -429,7 +429,7 @@ fn gemv_q8(
 }
 
 // Slower than the others, for what they do not cover
-@kernel
+@kernel(512)
 fn gemv_any(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
     rows0: u32, rows1: u32, rows2: u32, kinds: u32,
@@ -680,7 +680,7 @@ fn gemm_group(tg: *const Target, b: *const Batch, n_sb: u64, use_list: u32, kind
     put_token(tg, b, r8, b.first + t8 + 7, &c[0], 7, flip, use_list);
 }
 
-@kernel
+@kernel(128)
 @fastmath
 fn gemm(
     w0: *const u8, w1: *const u8, w2: *const u8, y0: *f32, y1: *f32, y2: *f32,
@@ -748,7 +748,7 @@ fn group_sum4(part: f32x4) -> f32x4 {
 fn group_inv_rms(part: f32, n: f32, eps: f32) -> f32 { return 1.0 / sqrt(group_sum(part) / n + eps); }
 
 // Batches only (gemv normalizes its own input). One group of 128 per vector; vector i uses row i % streams of w
-@kernel
+@kernel(128)
 fn rmsnorm(x: *const f32, w: *const f32, y: *f32, dim: u32, eps: f32, streams: u32) -> void {
     let n: u64 = cast(dim, u64);
     let off: u64 = cast(gpu_group_id(0), u64) * n;
@@ -773,7 +773,7 @@ fn rmsnorm(x: *const f32, w: *const f32, y: *f32, dim: u32, eps: f32, streams: u
 // the following n_kv_heads normalize k and append it together with v to this layer's KV cache [n_kv_heads][max_seq][head_dim].
 // (With the positions first, the values of one head would lie far apart: attention was 4 times slower on a Radeon 8060S.)
 // Only the first rope_dim elements of a head are rotated.
-@kernel
+@kernel(256)
 fn qk_rope(
     q: *f32, k: *const f32, v: *const f32,
     q_norm: *const f32, k_norm: *const f32, cos_tab: *const f32, sin_tab: *const f32,
@@ -1037,7 +1037,7 @@ fn attention(
     attention_out(tmp, id, q0 + 7, 7 < n_q, load_aligned(f32x8, &a[56]), extract(inv, 7), q, q_stride, dst, n_heads, kv_h, per_kv, head_dim);
 }
 
-@kernel
+@kernel(256)
 fn attention_128(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *f32, state: *f32,
     n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32, max_seq: u32,
@@ -1045,7 +1045,7 @@ fn attention_128(
     attention(q, k_cache, v_cache, out, state, n_heads, n_kv_heads, pos0, bt, q_stride, max_seq, 128);
 }
 
-@kernel
+@kernel(256)
 fn attention_256(
     q: *const f32, k_cache: *const f32, v_cache: *const f32, out: *f32, state: *f32,
     n_heads: u32, n_kv_heads: u32, pos0: u32, bt: u32, q_stride: u32, max_seq: u32,
@@ -1054,7 +1054,7 @@ fn attention_256(
 }
 
 // Batches only: g = silu(g) * u
-@kernel
+@kernel(256)
 fn swiglu(g: *f32, u: *const f32, n: u32) -> void {
     let i: u32 = gpu_global_id(0);
     if i < n { g[i] = silu(g[i]) * u[i]; }
@@ -1127,7 +1127,7 @@ fn delta_columns(s: f32x16, at: u64, k_prev: *f32, k: *f32, q: *f32, gain: f32, 
 // The update of S is delayed until the next token's pass over the row, so each token needs only one pass.
 // conv_in / conv_out: the last 3 inputs of the convolution, [3, qkv_dim]. They are separate because two value heads
 // can share one key head. fresh != 0: start from an empty state.
-@kernel
+@kernel(128)
 @fastmath
 fn deltanet(
     qkv: *const f32, z: *const f32, ab: *const f32, out: *f32,
@@ -1248,7 +1248,7 @@ fn goes_first(v: f32, i: u32, mine: f32, id: u32) -> u32 {
 // One group of 256 per token: writes the k experts with the largest router logits to ids (largest first) and their
 // softmax weights, rescaled to sum up to 1, to weights. The logit after the last expert belongs to the shared expert:
 // its sigmoid scales that expert's `up` values. n_experts <= 256.
-@kernel
+@kernel(256)
 fn moe_route(
     logits: *const f32, ids: *u32, weights: *f32, shared_up: *f32,
     n_experts: u32, k: u32, shared_dim: u32,
@@ -1290,7 +1290,7 @@ fn moe_route(
 }
 
 // One token: gate[s] = W_gate[ids[s]] * z and up[s] = W_up[ids[s]] * z for its k experts, with z = rmsnorm(x) * norm, or x if norm is null
-@kernel
+@kernel(512)
 @fastmath
 fn gemv_experts(
     w_gate: *const u8, w_up: *const u8, gate: *f32, up: *f32, ids: *const u32, x: *const f32, norm: *const f32,
@@ -1325,7 +1325,7 @@ fn gemv_experts(
 
 // One token: y (+)= sum over s of weights[s] * W_down[ids[s]] * (silu(gate[s]) * up[s]). The k inputs lie side by side,
 // so each set of rows covers the same rows of all k experts.
-@kernel
+@kernel(512)
 @fastmath
 fn gemv_experts_down(
     w: *const u8, y: *f32, ids: *const u32, weights: *const f32, gate: *const f32, up: *const f32,
@@ -1355,7 +1355,7 @@ fn gemv_experts_down(
 // Batches: every (token, expert) pair is one entry of a list sorted by expert, and `tiles` cuts the list into pieces of
 // up to GEMM_TOKENS entries of the same expert: (expert, first entry, end). Group (tile, GEMM_ROWS rows of the expert).
 // list_x != 0: entry i reads row list[i] of x and writes row i of y; otherwise it reads row i and writes row list[i].
-@kernel
+@kernel(128)
 @fastmath
 fn gemm_experts(
     w: *const u8, y: *f32, x: *const f32, tiles: *const u32, list: *const u32,
@@ -1383,7 +1383,7 @@ fn gemm_experts(
 }
 
 // Batches: x[t] (+)= sum over s of weights[t][s] * y[t][s]. One work-item per 4 of the n values of x
-@kernel
+@kernel(256)
 fn moe_sum(x: *f32, y: *const f32, weights: *const f32, dim: u32, k: u32, n: u32, add_to_x: u32) -> void {
     let i: u32 = gpu_global_id(0) * 4;
     if i >= n { return; }
@@ -1409,7 +1409,7 @@ fn moe_sum(x: *f32, y: *const f32, weights: *const f32, dim: u32, k: u32, n: u32
 const HC_STREAMS: u64 = 4;
 
 // Batches: y [bt, rank] = silu(low / HC_STREAMS)
-@kernel
+@kernel(256)
 fn hc_low(low: *const f32, y: *f32, rank: u32, bt: u32) -> void {
     let i: u32 = gpu_global_id(0);
     if i < rank * bt { y[i] = silu(low[i / rank * (rank + cast(HC_STREAMS, u32)) + i % rank] * 0.25); }
@@ -1435,7 +1435,7 @@ fn gated8(x: *const f32, norm: *const f32, gate: *const f32, inv: f32) -> f32x8 
 }
 
 // One group of 256 per token
-@kernel
+@kernel(256)
 @fastmath
 fn hc_mix(x: *const f32, norm: *const f32, gate: *const f32, mixed: *f32, dim: u32, eps: f32) -> void {
     let n: u64 = cast(dim, u64);
@@ -1468,7 +1468,7 @@ fn hc_mix(x: *const f32, norm: *const f32, gate: *const f32, mixed: *f32, dim: u
 }
 
 // x[t][s] += 2 * sigmoid(low[t][rank + s] / HC_STREAMS) * y[t]. One work-item per 4 of the n values of x
-@kernel
+@kernel(256)
 fn hc_add(x: *f32, y: *const f32, low: *const f32, dim: u32, rank: u32, n: u32) -> void {
     let i: u32 = gpu_global_id(0) * 4;
     if i >= n { return; }
@@ -1487,7 +1487,7 @@ fn hc_add(x: *f32, y: *const f32, low: *const f32, dim: u32, rank: u32, n: u32) 
 const PLE_PAST: u64 = 9; // `past` starts with the vectors of this many earlier tokens
 
 // One group of 256 per token and stream
-@kernel
+@kernel(256)
 fn ple_gate(
     x: *f32, key: *const f32, value: *const f32, norm_key: *const f32, norm_x: *const f32, norm_conv: *const f32,
     past: *f32, dim: u32, eps: f32,
@@ -1529,7 +1529,7 @@ fn ple_gate(
 
 // One work-item per element of the n_channels = HC_STREAMS * dim values of a token; afterwards `past` is ready for the
 // next batch. fresh != 0: there are no earlier tokens.
-@kernel
+@kernel(256)
 fn ple_conv(x: *f32, past: *f32, w: *const f32, n_channels: u32, bt: u32, fresh: u32) -> void {
     let ch: u64 = cast(gpu_global_id(0), u64);
     let n: u64 = cast(n_channels, u64);
@@ -1636,7 +1636,7 @@ fn repack_iq4xs(src: *const u8, dst: *u32) -> void {
 }
 
 // Copies `count` blocks of 256 weights from their GGUF layout to blocks first.. of a matrix of `total` blocks
-@kernel
+@kernel(256)
 fn repack(src: *const u8, dst: *u8, kind: u32, count: u32, first: u32, total: u32) -> void {
     let n: u64 = cast(gpu_global_id(0), u64);
     if n >= cast(count, u64) { return; }
